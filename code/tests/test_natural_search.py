@@ -113,14 +113,15 @@ def test_auto_paginates_whole_facts_in_rank_order(backend):
     assert titles == [f"地下书库巡检 {i}" for i in range(9)]
 
 
-def test_specific_question_drops_shared_name_only_and_keeps_named_exception(backend):
+def test_specific_question_prioritizes_topic_and_keeps_named_exception(backend):
     target = _seed(backend, "plants", "FernLab 灌溉", "温室滴灌阀门堵塞时反向冲洗。")
     exception = _seed(backend, "repairs", "会签名单", "Rhea 只批准更换，不能批准维修。")
     for i in range(7):
         _seed(backend, "events", f"展台编号 {i}", f"FernLab 在 {i} 号展台摆放海报。")
     q = "FernLab 的温室滴灌阀门堵塞怎么维修，要请 Rhea 批准吗？"
     page = search(q, data_dir=backend.data_dir, budget_tokens=12000)
-    assert {r["title"] for r in page["memories"]} == {target.title, exception.title}
+    assert page["memories"][0]["title"] == target.title
+    assert exception.title in {r["title"] for r in page["memories"]}
     # Literal browsing of the same name keeps all matching facts.
     all_rows = search("FernLab", data_dir=backend.data_dir, budget_tokens=12000)
     assert len(all_rows["memories"]) == 8
@@ -132,10 +133,10 @@ def test_scattered_common_words_are_weak_but_independent_answers_survive(backend
     for i in range(8):
         _seed(backend, "events", f"晚宴座位 {i}", f"餐桌在大厅。表面印花的是第 {i} 号菜单。")
     page = search("红木餐桌表面打磨前应该准备哪些工具？", data_dir=backend.data_dir, budget_tokens=12000)
-    assert {r["title"] for r in page["memories"]} == {main.title, extra.title}
+    assert {r["title"] for r in page["memories"][:2]} == {main.title, extra.title}
 
 
-def test_weak_semantic_neighbors_need_support_and_direct_facts_stay(backend, monkeypatch):
+def test_weak_semantic_neighbors_follow_direct_facts_and_paraphrases(backend, monkeypatch):
     direct = _seed(backend, "rental", "雪具归还", "提前归还滑雪板需要检查划痕。")
     synonym = _seed(backend, "rental", "器材交接", "将用具送回服务台验收，提前送回不退费。")
     weak = _seed(backend, "school", "课程表", "课程期间不得离开训练场。")
@@ -149,7 +150,7 @@ def test_weak_semantic_neighbors_need_support_and_direct_facts_stay(backend, mon
     monkeypatch.setattr(current_semantic, "semantic_discovery", semantic)
     q = "提前归还滑雪板有哪些手续？"
     page = search(q, data_dir=backend.data_dir)
-    assert {r["title"] for r in page["memories"]} == {direct.title, synonym.title}
+    assert [r["title"] for r in page["memories"]] == [synonym.title, direct.title, weak.title]
 
 
 def test_shared_subject_with_independent_wording_remains_available(backend):
@@ -159,7 +160,8 @@ def test_shared_subject_with_independent_wording_remains_available(backend):
         _seed(backend, "crafts", f"柜台位置 {i}", f"RiverMill 位于东区 {i} 号。")
     q = "RiverMill 手工工具损坏应该怎么办？"
     loans = search(q, data_dir=backend.data_dir, budget_tokens=12000)
-    assert {r["title"] for r in loans["memories"]} == {direct.title, extra.title}
+    assert loans["memories"][0]["title"] == direct.title
+    assert extra.title in {r["title"] for r in loans["memories"]}
 
 
 def test_topics_with_multiple_direct_facts_have_no_result_cap(backend):
@@ -170,26 +172,25 @@ def test_topics_with_multiple_direct_facts_have_no_result_cap(backend):
     assert len(result["memories"]) == 14
 
 
-def test_broader_read_is_explicit_scope_bound_and_paginated(backend):
+def test_full_candidate_set_is_scope_bound_and_paginated(backend):
     q = "FoxHouse 版画油墨开封后怎样存放？"
     _seed(backend, "art", "FoxHouse 版画油墨", "油墨开封后密封存放。")
     for i in range(8):
         _seed(backend, "art", f"展台编号 {i}", f"FoxHouse 在第 {i} 个大厅。")
     _seed(backend, "elsewhere", "其他项目", "FoxHouse 在别处。")
     request = dict(query=q, scope="project", project_name="art", data_dir=backend.data_dir)
-    assert len(search(**request, budget_tokens=9000)["memories"]) == 1
-    page = search(**request, include_weak=True, detail="candidates", budget_tokens=1000)
+    assert len(search(**request, budget_tokens=9000)["memories"]) == 9
+    page = search(**request, detail="candidates", budget_tokens=1000)
     cards = list(page["memories"])
     assert "continuation" in page
     while "continuation" in page:
         args = page["continuation"]["arguments"]
-        assert args["include_weak"] and args["project_name"] == "art"
+        assert args["project_name"] == "art"
         page = search(**args, data_dir=backend.data_dir)
         cards.extend(page["memories"])
         assert len(cards) <= 9
     assert len({r["title"] for r in cards}) == 9
     chosen = cards[-1]
     detail = dict(**request, detail="full", read_cursor=chosen["read_cursor"])
-    assert search(**detail)["status"] == "invalid"
-    assert search(**detail, include_weak=True)["memories"][0]["title"] == chosen["title"]
-    assert search(**request, include_weak="false")["status"] == "invalid"
+    assert search(**detail)["memories"][0]["title"] == chosen["title"]
+    assert search(**{**detail, "project_name": "elsewhere"})["status"] == "invalid"

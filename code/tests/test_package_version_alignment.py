@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -29,3 +30,13 @@ def test_runtime_version_matches_pyproject() -> None:
     )
     assert package is not None
     assert package.group(1) == __version__
+
+
+def test_fresh_install_probe_targets_package_version() -> None:
+    root = Path(__file__).resolve().parents[2]
+    outcomes = json.loads((root / ".codex/outcomes.json").read_text(encoding="utf-8"))
+    command = next(
+        check["command"] for claim in outcomes["claims"] for check in claim["checks"]
+        if check["id"] == "fresh_install_and_first_use"
+    )
+    assert command[command.index("--expected-version") + 1] == f"v{__version__}"

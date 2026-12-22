@@ -7,6 +7,7 @@ from pathlib import Path
 
 import harness_mem
 import pytest
+import yaml
 
 TEST_ROOT = Path(__file__).resolve().parent
 SCRIPTS_DIR = TEST_ROOT.parent / "scripts"
@@ -92,6 +93,9 @@ def test_release_workflow_gates_host_replay_and_upgrade_lifecycle() -> None:
         "python code/scripts/smoke_host_replay.py --require-installed-wheel" in workflow
     )
     assert "windows-upgrade-lifecycle-smoke" in workflow
+    # The baseline predates dependencies such as zstandard.
+    upgrade = yaml.safe_load(workflow)["jobs"]["windows-upgrade-lifecycle-smoke"]
+    assert all("--no-deps" not in step.get("run", "") for step in upgrade["steps"])
     assert "smoke_install_lifecycle.py prepare-upgrade" in workflow
     assert "smoke_install_lifecycle.py verify-upgrade" in workflow
     assert workflow.count("--require-installed-wheel") == 3

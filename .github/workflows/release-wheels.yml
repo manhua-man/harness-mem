@@ -145,7 +145,7 @@ jobs:
         run: >-
           python -c "import os, subprocess, sys;
           version=os.environ['RELEASE_TAG'].removeprefix('v');
-          subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', '--find-links', 'dist', 'harness-mem==' + version])"
+          subprocess.check_call([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--find-links', 'dist', 'harness-mem==' + version])"
       - name: Verify migration rollback, legacy restore, and cleanup retry
         run: >-
           python code/scripts/smoke_install_lifecycle.py verify-upgrade

@@ -47,11 +47,8 @@ def tool_search_memory(
     _render_response: Callable[[dict[str, Any]], Any] | None = None,
     _candidate_only: bool = False,
     _read_only_dir: Path | None = None,
-    _include_weak: bool = False,
 ) -> dict:
     """Read useful current facts, with whole-entry continuation for larger sets."""
-    if not isinstance(_include_weak, bool):
-        return {"status": "invalid", "memories": [], "reason": "include_weak must be a boolean."}
     if scope not in {"all", "project"}:
         return {"success": False, "error": "scope must be project or all"}
     if scope == "project" and not project_name:
@@ -95,15 +92,12 @@ def tool_search_memory(
     if query or task_context is not None:
         entries = read_knowledge.rank_current_knowledge(
             rows, project_name=selected_project, query=query, data_dir=data_dir,
-            user_search=_read_only_dir is not None, include_weak=_include_weak,
+            user_search=_read_only_dir is not None,
             expand_long_query=True, source_kinds=source_kinds, discovery=discovery, task_context=task_context,
         )
     else:
         entries = read_knowledge.browse_current_knowledge(rows, project_name=selected_project, source_kinds=source_kinds)
 
-    if _include_weak:
-        # Bind paging and selected reads to the same breadth as the first call.
-        discovery["binding"] = "expanded:" + discovery.get("binding", "")
     parsed_parts = discovery.get("question_parts", []) if detail == "auto" and not _candidate_only else []
     multipart = bool(parsed_parts) and not _include_diagnostics and _render_response is None
     parts = parsed_parts if cursor is None else []
@@ -150,9 +144,6 @@ def tool_search_memory(
         receipts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         reading = dict(reading)
-        if _include_weak and reading.get("continuation"):
-            call = reading["continuation"]
-            reading["continuation"] = {**call, "arguments": {**call["arguments"], "include_weak": True}}
         if candidate_only:
             memories = project_candidates(page, index)
             if detail == "candidates" and reading.get("continuation") and not index:
@@ -250,8 +241,7 @@ def tool_search_memory(
             payload["retry_without_project_filter"] = {
                 "only_if": "user_did_not_request_project_only",
                 "tool": "search_memory",
-                "arguments": {"query": query, "scope": "all",
-                              **({"include_weak": True} if _include_weak else {})},
+                "arguments": {"query": query, "scope": "all"},
                 **({"reuse_arguments": ["task_context"]} if task_context is not None else {}),
             }
         if not _include_diagnostics:
