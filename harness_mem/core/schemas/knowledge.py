@@ -7,6 +7,9 @@ decisions exist only while a job is unfinished.
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
@@ -15,7 +18,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from harness_mem.core.schemas.assimilation import AssimilationDisposition
 from harness_mem.core.schemas.evidence import EvidenceBasis, EvidenceBinding, EvidenceRef, VerificationOutcome
-from harness_mem.core.schemas.source_report import ReportTopicJudgment, SourceReport
+from harness_mem.core.schemas.source_report import ReportTopicJudgment, SourceReport, source_report_snapshot
 
 
 KnowledgeCandidateStatus = Literal[
@@ -58,6 +61,8 @@ class KnowledgeEntry(BaseModel):
 
     id: str = Field(default_factory=lambda: str(uuid4()))
     project_name: str = Field(min_length=1)
+    # The original project still owns the job, source locators and transaction.
+    knowledge_project: str | None = None
     module_path: list[str] = Field(min_length=1)
     title: str = Field(min_length=1)
     statement: str = Field(min_length=1)
@@ -67,6 +72,15 @@ class KnowledgeEntry(BaseModel):
     updated_at: datetime = Field(default_factory=_utc_now)
 
     model_config = {"extra": "forbid"}
+
+    @property
+    def effective_project(self) -> str:
+        return self.knowledge_project or self.project_name
+
+    @field_validator("knowledge_project")
+    @classmethod
+    def normalize_owner(cls, value: str | None) -> str | None:
+        return _single_line(value, field_name="knowledge_project") if value is not None else None
 
     @model_validator(mode="after")
     def retain_report_boundary(self) -> "KnowledgeEntry":
@@ -100,6 +114,8 @@ class KnowledgeEntry(BaseModel):
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
         }
+        if self.knowledge_project is not None:
+            payload["knowledge_project"] = self.knowledge_project
         if self.source_report is not None:
             payload["source_report"] = self.source_report.model_dump(mode="json")
         return payload
@@ -332,7 +348,34 @@ class AssimilationDecision(BaseModel):
         return cls(**normalized)
 
 
+def target_version(snapshot: Mapping[str, Any]) -> str:
+    """Hash the offered title, statement, module and report authority."""
+
+    body = {
+        "title": snapshot.get("title"),
+        "statement": snapshot.get("statement"),
+        "topic_path": list(snapshot.get("topic_path") or []),
+        "source_report": snapshot.get("source_report"),
+    }
+    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def entry_version_snapshot(entry: KnowledgeEntry) -> dict[str, Any]:
+    snapshot = {
+        "id": entry.id,
+        "title": entry.title,
+        "statement": entry.statement,
+        "topic_path": list(entry.module_path),
+        "source_report": source_report_snapshot(entry.source_report),
+    }
+    snapshot["version"] = target_version(snapshot)
+    return snapshot
+
+
 __all__ = [
+    "target_version",
+    "entry_version_snapshot",
     "AssimilationDecision",
     "ClaimKind",
     "KnowledgeCandidate",

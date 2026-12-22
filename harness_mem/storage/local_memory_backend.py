@@ -41,8 +41,12 @@ class LocalMemoryBackend:
         self.runtime_error: str | None = None
         self.runtime_recovery_hint: str | None = None
 
-    async def init(self) -> None:
-        """Initialize the backend using canonical-first runtime bootstrap."""
+    async def init(self, *, backfill_verbatim_index: bool = True) -> None:
+        """Open stores, repairing historical postings for full-text consumers by default.
+
+        Manual readers use direct IDs. Their snapshots defer text indexing
+        until an actual verbatim query needs it.
+        """
         runtime = bootstrap_canonical_runtime(self.data_dir)
         self.runtime_state = runtime.mode
         self.runtime_error = runtime.error
@@ -52,13 +56,15 @@ class LocalMemoryBackend:
         self._verbatim_store = LocalVerbatimStore(
             self.data_dir,
             canonical_mode=canonical_mode,
+            defer_text_index=not backfill_verbatim_index,
         )
         self._structured_store = LocalStructuredStore(
             self.data_dir,
             canonical_mode=canonical_mode,
         )
-        self._transcript_store = TranscriptStore(self.data_dir)
-        await self._verbatim_store.init_runtime()
+        self._transcript_store = TranscriptStore(self.data_dir, compact_chunks=not backfill_verbatim_index)
+        if backfill_verbatim_index:
+            await self._verbatim_store.init_runtime()
         await self._structured_store.init_runtime()
 
     async def close(self) -> None:

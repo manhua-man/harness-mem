@@ -12,10 +12,6 @@ import io
 from pathlib import Path
 from typing import Any
 
-from harness_mem.commands.dream import (
-    dream_once,
-    latest_dream_ledger,
-)
 from harness_mem.commands.support import find_project_root, get_active_project
 from harness_mem.config.errors import ConfigError
 from harness_mem.config.merge import MergedConfig, load_merged_config
@@ -168,6 +164,8 @@ def tool_dream_ledger(
     run_id: str | None = None,
 ) -> dict:
     """Return the latest v3.1 DreamRun ledger, or one run by id."""
+    from harness_mem.commands.dream import latest_dream_ledger
+
     resolved = _resolve_project_for_dream(project_name)
     if not resolved:
         return {
@@ -191,6 +189,8 @@ def tool_dream_run(
     project_root: str | None = None,
 ) -> dict:
     """Run one v3.1 dream maintenance pass and return its ledger payload."""
+    from harness_mem.commands.dream import dream_once
+
     resolved = _resolve_project_for_dream(project_name)
     if not resolved:
         return {

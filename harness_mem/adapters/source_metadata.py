@@ -13,14 +13,76 @@ import json
 import os
 from pathlib import Path
 from typing import Any, cast
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 
+from harness_mem.adapters.codex_rollout import read_rollout_bytes
 from harness_mem.adapters.protocol import SessionRecord
 
 
 ROOT_FIELDS = ("cwd", "project_root", "workspace_root", "workspace")
 HEADER_BYTES = 65536
+MAX_CODEX_HEADER_BYTES = 8 * 1024 * 1024
+
+
+def _codex_header_origin(payload: Mapping[str, Any]) -> dict[str, str]:
+    source = payload.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+    declared = payload.get("parent_thread_id")
+    if source == "subagent" or isinstance(source, dict) and "subagent" in source:
+        if parent is not None and declared is not None and parent != declared:
+            return {"kind": "declared_unknown"}
+        parent = parent if parent is not None else declared
+        if parent is None:
+            return {"kind": "delegated"}
+        if isinstance(parent, str) and parent.strip() and parent != payload.get("id"):
+            return {"kind": "delegated", "parent_thread_id": parent}
+        return {"kind": "declared_unknown"}
+    if declared is not None or payload.get("thread_source") == "subagent":
+        return {"kind": "declared_unknown"}
+    if "source" not in payload:
+        return {"kind": "legacy_missing"}
+    if isinstance(source, str) and source in {"cli", "vscode", "exec"}:
+        return {"kind": "primary"}
+    return {"kind": "declared_unknown"}
+
+
+def codex_history_start(records: Sequence[Mapping[str, Any]]) -> int:
+    """Return the first locally authored record, or zero for a plain rollout.
+
+    Desktop can prefix a delegated thread with an entire parent rollout. The
+    child's own header is still record zero. Trust the zero-based cut only when
+    the parent identity and the child's native settings event corroborate it.
+    """
+    headers = [(i, record.get("payload")) for i, record in enumerate(records)
+               if record.get("type") == "session_meta"]
+    if not headers:
+        return 0
+    first, header = headers[0]
+    if not isinstance(header, dict):
+        raise ValueError("invalid_codex_header")
+    start = header.get("subagent_history_start_ordinal")
+    if start is None:
+        if any(not isinstance(value, dict) or value.get("id") != header.get("id")
+               for _, value in headers[1:]):
+            raise ValueError("codex_unverified_inherited_history")
+        return 0
+    child = header.get("id")
+    parent = _codex_header_origin(header).get("parent_thread_id")
+    if (first != 0 or not isinstance(child, str) or not child.strip() or not parent
+            or header.get("forked_from_id", parent) != parent
+            or type(start) is not int or not 1 < start < len(records)
+            or len(headers) != 2 or headers[1][0] != 1 or not isinstance(headers[1][1], dict)
+            or headers[1][1].get("id") != parent):
+        raise ValueError("codex_unverified_inherited_history")
+    event = records[start]
+    marker = event.get("payload")
+    if (event.get("type") != "event_msg" or not isinstance(marker, dict)
+            or marker.get("type") != "thread_settings_applied" or marker.get("thread_id") != child):
+        raise ValueError("codex_unverified_inherited_history")
+    return start
 
 
 def codex_session_origin(records: Iterable[Mapping[str, Any]]) -> dict[str, str]:
@@ -29,26 +91,17 @@ def codex_session_origin(records: Iterable[Mapping[str, Any]]) -> dict[str, str]
     Missing declarations preserve the pre-existing legacy author contract.
     An explicit unrecognized declaration cannot claim that legacy exemption.
     """
-    origins: list[dict[str, str]] = []
-    for record in records:
-        if record.get("type") != "session_meta":
-            continue
-        payload = record.get("payload")
-        if not isinstance(payload, dict) or "source" not in payload:
-            continue
-        source = payload["source"]
-        if isinstance(source, str) and source in {"cli", "vscode", "exec"}:
-            origin = {"kind": "primary"}
-        elif source == "subagent" or isinstance(source, dict) and "subagent" in source:
-            origin = {"kind": "delegated"}
-            subagent = source.get("subagent") if isinstance(source, dict) else None
-            spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-            parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
-            if isinstance(parent, str) and parent.strip():
-                origin["parent_thread_id"] = parent
-        else:
-            origin = {"kind": "declared_unknown"}
-        origins.append(origin)
+    rows = records if isinstance(records, Sequence) else list(records)
+    headers = [r.get("payload") for r in rows if r.get("type") == "session_meta"]
+    if len(headers) > 1:
+        try:
+            if codex_history_start(rows):
+                headers = headers[:1]
+        except ValueError:
+            return {"kind": "declared_unknown"}
+    if any(not isinstance(header, dict) for header in headers):
+        return {"kind": "declared_unknown"}
+    origins = [_codex_header_origin(header) for header in headers if isinstance(header, dict)]
     if not origins:
         return {"kind": "legacy_missing"}
     if any(origin != origins[0] for origin in origins[1:]):
@@ -110,6 +163,22 @@ def read_jsonl_metadata(
     return list(roots), dict(header)
 
 
+def _codex_prefix(path: Path, budget: int, size: int) -> tuple[bytes, bool]:
+    """Use decompressed lengths to detect truncation and extend only a long first header."""
+    compressed = path.name.lower().endswith(".jsonl.zst")
+    ceiling = MAX_CODEX_HEADER_BYTES if budget == HEADER_BYTES else budget
+    while True:
+        data = read_rollout_bytes(path, limit=budget + int(compressed))
+        truncated = (len(data) if compressed else size) > budget
+        prefix = data[:budget]
+        # Do not widen discovery for arbitrary oversized data or an anonymous
+        # record. These hints only buy a full-header read, never an identity.
+        if (not truncated or budget >= ceiling or b"\n" in prefix or b"\r" in prefix
+                or b'"session_meta"' not in prefix or b'"id"' not in prefix):
+            return prefix, truncated
+        budget = min(ceiling, budget * 2)
+
+
 @lru_cache(maxsize=4096)
 def _read_jsonl_metadata(
     path: Path, client: str, byte_budget: int, mtime_ns: int, size_bytes: int, workspace_root: str | None,
@@ -119,11 +188,15 @@ def _read_jsonl_metadata(
     roots: list[str] = []
     header: dict[str, Any] = {}
     codex_headers: list[dict[str, Any]] = []
-    with path.open("rb") as stream:
-        prefix = stream.read(byte_budget)
+    if client == "codex":
+        prefix, truncated = _codex_prefix(path, byte_budget, size_bytes)
+    else:
+        with path.open("rb") as stream:
+            prefix = stream.read(byte_budget)
+        truncated = size_bytes > len(prefix)
     # An incomplete final line is not a JSON record and cannot establish roots.
     lines = prefix.splitlines()
-    if prefix and not prefix.endswith((b"\n", b"\r")) and size_bytes > len(prefix):
+    if prefix and not prefix.endswith((b"\n", b"\r")) and truncated:
         lines = lines[:-1]
     for line in lines:
         if not line.strip():
@@ -143,13 +216,17 @@ def _read_jsonl_metadata(
                 continue
             metadata = payload
             if record.get("type") == "session_meta":
-                codex_headers.append({"type": "session_meta", "payload": {
-                    **({"source": payload["source"]} if "source" in payload else {}),
-                }})
+                codex_headers.append(record)
         if not header:
             header = {key: metadata[key] for key in (*ROOT_FIELDS, "id", "session_id", "timestamp")
                       if key in metadata and isinstance(metadata[key], (str, int, float))}
         roots.extend(structured_metadata_roots(metadata, workspace_root=workspace_root))
+        if client == "codex" and record.get("type") == "session_meta" and (
+            metadata.get("subagent_history_start_ordinal") is not None
+        ):
+            # The bounded prefix can stop inside a parent's copied history.
+            # Full inspection independently verifies the cut and local roots.
+            break
     if client == "codex":
         header["codex_session_origin"] = codex_session_origin(codex_headers)
     return tuple(dict.fromkeys(roots)), header

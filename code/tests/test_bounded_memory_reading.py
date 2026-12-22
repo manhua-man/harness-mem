@@ -118,6 +118,7 @@ def _read_candidate(candidate, *, query, expected, budget=2000, feedback=True):
     assert full["detail"] == "full", full
     assert full["memories"] == [{
         "title": expected.title, "statement": expected.statement,
+        "source": {"kind": "repository"},
         "project_name": expected.project_name,
     }]
     call = full["record_outcome_call"]
@@ -267,7 +268,8 @@ def test_medium_chinese_question_can_discover_a_matching_step(backend):
     candidate = next(row for row in page["memories"] if row["title"] == entry.title)
     opened = tool_handlers.tool_search_memory(query=query, scope="project", project_name="fictional",
                                        detail="full", cursor=candidate["read_cursor"])
-    assert opened["memories"] == [{"title": entry.title, "statement": entry.statement}]
+    assert opened["memories"] == [{"title": entry.title, "statement": entry.statement,
+                                   "source": {"kind": "repository"}}]
 
 
 def test_natural_search_keeps_explicit_parts_in_order_and_reads_original_query(backend, monkeypatch):
@@ -539,6 +541,7 @@ def test_candidate_search_keeps_a_reading_link_when_no_title_fits(backend):
     full = _continue(result)
     assert full["memories"] == [{
         "title": entry.title.strip(), "statement": entry.statement, "project_name": entry.project_name,
+        "source": {"kind": "repository"},
     }]
 
 

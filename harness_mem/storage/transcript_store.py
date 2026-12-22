@@ -27,14 +27,16 @@ from harness_mem.transcript_chunking import (
 )
 from harness_mem.storage.session_distill_store import SessionDistillStore
 
-TRANSCRIPT_LEDGER_SCHEMA_VERSION = 7
+_INLINE_CHUNK_VERSION = 7
+TRANSCRIPT_LEDGER_SCHEMA_VERSION = 8
 
 
 class TranscriptStore:
     """SQLite-backed source-revision ledger independent of derived search data."""
 
-    def __init__(self, data_dir: Path, *, read_only: bool = False) -> None:
+    def __init__(self, data_dir: Path, *, read_only: bool = False, compact_chunks: bool = False) -> None:
         self.db_path = Path(data_dir) / "transcript_ledger.sqlite"
+        self._compact_chunks = compact_chunks
         if not read_only:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
@@ -58,6 +60,7 @@ class TranscriptStore:
             self._conn,
             self._lock,
             get_source=self.get_source,
+            get_chunk=self._get_chunk_locked,
             reconstruct=self.reconstruct,
             manual_job_check=self._manual_job_check,
             paused_batch_check=self._paused_batch_check,
@@ -174,8 +177,15 @@ class TranscriptStore:
                     "DELETE FROM transcript_chunks WHERE source_id = ? AND source_revision = ?",
                     (source.id, source.source_revision),
                 )
+                # Character ranges refer only to the frozen UTF-8 bytes. Native
+                # exports with a distinct normalized representation stay inline.
+                reference = self._compact_chunks and source.raw_sha256 == source.normalized_sha256
+                if reference and chunks:
+                    # Older writers must refuse this ledger. Publish the format
+                    # marker atomically with the first range, never on open alone.
+                    self._conn.execute(f"PRAGMA user_version={TRANSCRIPT_LEDGER_SCHEMA_VERSION}")
                 for chunk in chunks:
-                    self._insert_chunk_locked(chunk)
+                    self._insert_chunk_locked(chunk, reference=reference)
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -309,13 +319,41 @@ class TranscriptStore:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT data FROM transcript_chunks
+                SELECT source_id, source_revision, data FROM transcript_chunks
                 WHERE source_id = ? AND source_revision = ?
                 ORDER BY chunk_index ASC
                 """,
                 (source_id, revision),
             ).fetchall()
-        return [TranscriptChunk.from_dict(json.loads(row["data"])) for row in rows]
+            return self._decode_chunks(rows)
+
+    def _get_chunk_locked(self, chunk_id: str) -> TranscriptChunk | None:
+        row = self._conn.execute(
+            "SELECT source_id, source_revision, data FROM transcript_chunks WHERE id=?",
+            (chunk_id,),
+        ).fetchone()
+        return self._decode_chunks([row])[0] if row else None
+
+    def _decode_chunks(self, rows: list[sqlite3.Row]) -> list[TranscriptChunk]:
+        """Load one revision at most once per page set, including read-only opens."""
+        text = None
+        chunks = []
+        for row in rows:
+            data = json.loads(row["data"])
+            if data.pop("frozen_range", False):
+                if ("raw_content" in data or data["source_id"] != row["source_id"]
+                        or data["source_revision"] != row["source_revision"]):
+                    raise ValueError("invalid frozen chunk reference")
+                if text is None:
+                    text = self.reconstruct_raw(
+                        row["source_id"], source_revision=row["source_revision"],
+                    ).decode("utf-8")
+                start, end = data["char_start"], data["char_end"]
+                if not 0 <= start <= end <= len(text) or sha256_text(text[start:end]) != data["content_sha256"]:
+                    raise ValueError("frozen chunk range or content hash mismatch")
+                data["raw_content"] = text[start:end]
+            chunks.append(TranscriptChunk.from_dict(data))
+        return chunks
 
     def reconstruct(self, source_id: str, *, source_revision: str | None = None) -> str:
         revision_id = source_revision
@@ -328,7 +366,9 @@ class TranscriptStore:
         if revision is None:
             raise KeyError(f"{source_id}@{revision_id}")
         chunks = self.list_chunks(source_id, source_revision=revision_id)
-        if not chunks and revision.normalized_size_bytes == 0:
+        if not chunks:
+            if revision.normalized_size_bytes:
+                raise ValueError("stored transcript chunks are missing")
             return ""
         return reconstruct_transcript(
             chunks,
@@ -814,6 +854,7 @@ class TranscriptStore:
         limit: int | None = 1,
         lease_seconds: int = 300,
         execution_source: str = "interactive_agent",
+        expected_chunk_id: str | None = None,
     ) -> list[tuple[TranscriptChunk, DistillChunkCheckpoint]]:
         return self._distill.claim_chunks(
             job_id,
@@ -821,6 +862,7 @@ class TranscriptStore:
             limit=limit,
             lease_seconds=lease_seconds,
             execution_source=execution_source,
+            expected_chunk_id=expected_chunk_id,
         )
 
     def checkpoint_distill_chunk(
@@ -1551,9 +1593,8 @@ class TranscriptStore:
                             (str(payload.get("source_uri") or ""), row["id"]),
                         )
                 self._create_schema_locked()
-            self._conn.execute(
-                f"PRAGMA user_version={TRANSCRIPT_LEDGER_SCHEMA_VERSION}"
-            )
+            if version < _INLINE_CHUNK_VERSION:
+                self._conn.execute(f"PRAGMA user_version={_INLINE_CHUNK_VERSION}")
             self._conn.commit()
 
     def _create_schema_locked(self) -> None:
@@ -1790,7 +1831,11 @@ class TranscriptStore:
             ),
         )
 
-    def _insert_chunk_locked(self, chunk: TranscriptChunk) -> None:
+    def _insert_chunk_locked(self, chunk: TranscriptChunk, *, reference: bool = False) -> None:
+        data = chunk.to_dict()
+        if reference:
+            del data["raw_content"]
+            data["frozen_range"] = True
         self._conn.execute(
             """
             INSERT INTO transcript_chunks (
@@ -1805,7 +1850,7 @@ class TranscriptStore:
                 chunk.chunk_index,
                 chunk.content_sha256,
                 chunk.size_bytes,
-                json.dumps(chunk.to_dict(), ensure_ascii=False),
+                json.dumps(data, ensure_ascii=False),
             ),
         )
 

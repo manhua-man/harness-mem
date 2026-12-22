@@ -12,7 +12,6 @@ import pytest
 from harness_mem.adapters import native_tool_evidence as native_reader
 from harness_mem.commands import session_inventory
 from harness_mem.config.merge import MergedConfig
-from harness_mem.distill import Distill
 from harness_mem.mcp import tool_handlers
 from harness_mem.mcp.distill_projection import render_distill_exchange_windows
 from harness_mem.mcp.session_handlers import tool_inspect_sessions
@@ -155,14 +154,15 @@ def test_active_native_source_cannot_mask_capture_exclusion(device, tmp_path, mo
     assert "records" not in result
 
 
+def _binding(prepared):
+    return {key: prepared["native_evidence"][key] for key in ("source_id", "source_revision", "native_sha256")}
+
+
 def _read(backend, prepared, **updates):
-    args = deepcopy(prepared["native_evidence"]["read"]["arguments"])
-    args["native_evidence"].update(updates)
-    assert prepared["native_evidence"]["read"]["method"] == "read"
     # These low-level probes change the selected connection during the read.
     # Exercise that exact connection instead of opening a fresh API operation.
     return tool_handlers.tool_prepare_session_distill(
-        distill_job_id=args["job_id"], native_evidence=args["native_evidence"], run_ingest=False,
+        distill_job_id=prepared["distill_job_id"], native_evidence={**_binding(prepared), **updates}, run_ingest=False,
     )
 
 
@@ -170,6 +170,7 @@ def test_prepare_supplies_complete_paginated_native_tool_evidence_without_progre
     backend, path, prepared, source_records = _prepare(device, tmp_path)
     locator = prepared["native_evidence"]
     assert locator["status"] == "available", locator
+    assert not {"read", "review_questions"} & locator.keys()
     assert locator["record_count"] == 4
     before_source = path.read_bytes()
     before_jobs = [job.model_dump(mode="json") for job in backend.transcript_store.list_distill_jobs()]
@@ -268,7 +269,7 @@ def test_manual_operation_requires_matching_typed_native_call_and_result(device,
     assert binding.native_trace["result_line"] == result["native_line"]
 
 
-def test_native_questions_catch_tool_only_conditions_before_write(device, tmp_path, monkeypatch):
+def test_explicit_tool_quotes_bind_each_detail_and_detect_lost_content_on_replay(device, tmp_path, monkeypatch):
     validation = 'if (!validateImport(records)) throw new Error("Invalid import records format");'
     failure = "On failure, import records keeps the previous list."
     applicability = "Only when import records uses a local source does the rule apply."
@@ -293,16 +294,19 @@ def test_native_questions_catch_tool_only_conditions_before_write(device, tmp_pa
     reference = workspace / "workflow.txt"
     reference.write_text(report, encoding="utf-8")
     backend, _, prepared, _ = _prepare(device, tmp_path, report=report, tail=tail)
-    args = prepared["native_evidence"]["review_questions"]["arguments"]
-    assert args["native_evidence"]["view"] == "questions"
-    first = _read(backend, prepared, view="questions", page_chars=100)["native_evidence"]
-    assert first["next_offset"] == 100 and first["revision_verified"]
-    rest = _read(backend, prepared, view="questions", offset=100)["native_evidence"]
-    questions = [json.loads(line) for line in (first["content"] + rest["content"]).splitlines()]
-    assert {q["kind"] for q in questions} == {"validation", "failure", "applicability"}
-    assert {q["call_id"] for q in questions} == {"import-check"}
-    assert {q["condition"] for q in questions} == {validation, failure, applicability, unrelated}
-    assert {q["condition"] for q in questions if q["quote_field"] == "call_quote"} == {validation, applicability}
+    page = _read(backend, prepared, query="import-check")["native_evidence"]
+    call, result = [json.loads(line) for line in page["content"].splitlines()]
+    phrases = {
+        validation: "Import rejects invalid record structure",
+        failure: "A failed import keeps the old list",
+        applicability: "This behavior applies to the local import path",
+    }
+    operations = [{
+        "call_id": call["call_id"], "call_line": call["native_line"], "result_line": result["native_line"],
+        "ref": 1, "phrase": phrase, "observed_as": "inspection",
+        "call_quote": quote if quote in call["text"] else "*** Begin Patch",
+        "result_quote": quote if quote in result["text"] else receipt,
+    } for quote, phrase in phrases.items()]
     point = {
         "content": report, "canonical_title": "Import records workflow", "topic_path": ["Import"],
         "assimilation_disposition": "add", "evidence_basis": "repository",
@@ -313,11 +317,7 @@ def test_native_questions_catch_tool_only_conditions_before_write(device, tmp_pa
                    "reason": "Check the implementation from the native records.",
                    "conditions": [], "undecided_state": None,
                    "evidence": [{"ref": 1, "target": "claim", "quote": report}],
-                   "operations": [{
-                       **{key: questions[0][key] for key in ("call_id", "call_line", "result_line")},
-                       "ref": 1, "phrase": report, "observed_as": "inspection",
-                       "call_quote": "*** Begin Patch", "result_quote": receipt,
-                   }]},
+                   "operations": operations},
     }
     request = {
         "project_name": prepared["project_name"], "job_id": prepared["distill_job_id"],
@@ -329,23 +329,10 @@ def test_native_questions_catch_tool_only_conditions_before_write(device, tmp_pa
         },
     }
     rejected = tool_handlers.tool_finalize_session_distill(**request)
-    assert rejected["error"] == "source_conditions_need_review"
-    questions = [q for q in questions if q["condition"] != unrelated]
-    assert {q["id"] for q in rejected["condition_checks"]} == {q["id"] for q in questions}
+    assert "submitted claim phrase" in rejected["error"], rejected
     assert tool_handlers.tool_search_memory(query="")["memories"] == []
 
-    phrases = {
-        validation: "Import rejects invalid record structure",
-        failure: "A failed import keeps the old list",
-        applicability: "This behavior applies to the local import path",
-    }
     point["content"] = ". ".join(phrases.values()) + "."
-    point["review"]["operations"] = [{
-        **{key: q[key] for key in ("call_id", "call_line", "result_line")},
-        "ref": 1, "phrase": phrases[q["condition"]], "observed_as": "inspection",
-        "call_quote": q["condition"] if q["quote_field"] == "call_quote" else "*** Begin Patch",
-        "result_quote": q["condition"] if q["quote_field"] == "result_quote" else receipt,
-    } for q in questions]
     saved = tool_handlers.tool_finalize_session_distill(**request)
     assert saved["success"] and saved["readback_verified"], saved
     row, = saved["knowledge_changes"]
@@ -375,105 +362,6 @@ def test_native_questions_catch_tool_only_conditions_before_write(device, tmp_pa
     replayed = tool_handlers.tool_finalize_session_distill(**request)
     assert not replayed["success"]
     assert replayed["reason_codes"] == ["reviewed_source_detail_missing_from_current_knowledge"]
-
-
-def test_native_condition_review_coalesces_readbacks_and_keeps_table_cells_in_scope():
-    from harness_mem.commands.manual_condition_review import ConditionReviewRequired, review_source_conditions
-    from harness_mem.commands.native_review_questions import native_review_questions
-
-    required = "+| 操作反馈 | 上传失败后提示用户怎样继续，操作反馈需要说明文件是否保留 | 交互规范 |"
-    unrelated = "+| 录制失败后的下一版重点 | 先保留缓存再决定重试 | 仅作操作反馈的规划示例 |"
-    records = []
-    for index, result in enumerate([f"{required}\n{unrelated}", required]):
-        line = index * 2 + 1
-        records.extend([
-            {"type": "function_call", "call_id": str(index), "native_line": line, "text": "{}"},
-            {"type": "function_call_output", "call_id": str(index), "native_line": line + 1, "text": result},
-        ])
-    point = {
-        "canonical_title": "上传操作反馈与下一版重点",
-        "content": "上传操作反馈要让用户知道怎样继续，随后确定下一版重点。",
-        "assimilation_disposition": "add",
-        "review": {"use": "reusable_knowledge"},
-    }
-    assert len(list(native_review_questions(records, "revision"))) == 3
-    with pytest.raises(ConditionReviewRequired) as blocked:
-        review_source_conditions(revision="revision", transcript="", project_root=None,
-                                 points=[point], exclusions={}, native_records=records)
-    assert [item["condition"] for item in blocked.value.findings] == [required]
-
-
-def test_ancillary_document_intent_and_external_footer_do_not_block_a_source_review():
-    from harness_mem.commands.manual_condition_review import ConditionReviewRequired, review_source_conditions
-
-    prose = ("User: 核对归档规则。\n\nAssistant: 我要把归档规则补进 review.md，避免目录里只有泛泛的登记信息。"
-             "只有核对归档规则的校验结果后才可写入发布记录。")
-    unrelated = ("The import records tool is documented here. ... * Starting January 1, the external "
-                 "launcher only supports Windows 10 and later versions.")
-    records = [
-        {"type": "function_call", "call_id": "search", "native_line": 1, "text": "{}"},
-        {"type": "function_call_output", "call_id": "search", "native_line": 2, "text": unrelated},
-    ]
-    point = {"canonical_title": "归档规则与登记信息", "content": "归档规则 uses the import records tool.",
-             "assimilation_disposition": "add", "review": {"use": "reusable_knowledge"}}
-    with pytest.raises(ConditionReviewRequired) as blocked:
-        review_source_conditions(revision="revision", transcript=prose, project_root=None,
-                                 points=[point], exclusions={}, native_records=records)
-    assert [item["condition"] for item in blocked.value.findings] == ["只有核对归档规则的校验结果后才可写入发布记录"]
-
-
-def test_windows_launch_review_uses_the_invocation_and_keeps_distinct_failures():
-    from harness_mem.commands.manual_condition_review import ConditionReviewRequired, review_source_conditions
-
-    records = []
-    verification = "npm run verify:sample"
-    for call_line, (command, workdir, code) in enumerate([
-        ("Get-Content -Raw guide.md", "/project", 5),
-        (verification, "/project", 5),
-        (verification, "/project", 5),
-        (verification, "/project/alternate", 5),
-        (verification, "/project", 2),
-    ], 1):
-        call_id = str(call_line)
-        native_line = call_line * 4 - 3
-        options = json.dumps({"command": command, "workdir": workdir})
-        if call_line == 3:
-            options = options.replace('"command":', 'command:').rstrip("}") + ', "sandbox_permissions":"use_default"}'
-        result = (
-            'Script failed\nWall time 0.1 seconds\nOutput:\n\nScript error:\n'
-            'execution error: Io(Custom { kind: Other, error: "windows sandbox: runner failed during SpawnChild: '
-            f'CreateProcessAsUserW failed: {code} (reason) | cwd=temporary-{call_id} | cmd=PowerShell'
-        )
-        records.extend([
-            {"type": "custom_tool_call", "name": "exec", "call_id": call_id, "native_line": native_line,
-             "text": f"const r = await tools.shell_command({options}); text(r);"},
-            {"type": "custom_tool_call_output", "call_id": call_id, "native_line": native_line + 1,
-             "text": "Script running with cell ID 42\n" if call_line == 3 else result},
-        ])
-        if call_line == 3:
-            records.extend([
-                {"type": "function_call", "name": "wait", "call_id": "poll", "native_line": native_line + 2,
-                 "text": '{"cell_id":"42"}'},
-                {"type": "function_call_output", "call_id": "poll", "native_line": native_line + 3, "text": result},
-            ])
-    point = {"canonical_title": "Sample runtime verification", "assimilation_disposition": "add",
-             "content": f"`{verification}` was blocked by the windows sandbox at CreateProcessAsUserW failed.",
-             "review": {"use": "reusable_knowledge"}}
-
-    def blocked_lines():
-        with pytest.raises(ConditionReviewRequired) as blocked:
-            review_source_conditions(revision="revision", transcript="", project_root=None, points=[point],
-                                     exclusions={}, native_records=records)
-        return {finding["result_line"] for finding in blocked.value.findings}
-
-    assert blocked_lines() == {12, 14, 18}
-    point["review"]["operations"] = [{
-        "call_id": "2", "call_line": 5, "result_line": 6, "phrase": verification,
-        "result_quote": records[3]["text"],
-    }]
-    assert blocked_lines() == {14, 18}
-    point["content"] += " The inspection command Get-Content -Raw guide.md was also blocked."
-    assert blocked_lines() == {2, 14, 18}
 
 
 def test_bound_user_evidence_can_support_an_attributed_report_and_resume_deferred_points(device, tmp_path):
@@ -540,12 +428,12 @@ def test_bound_user_evidence_can_support_an_attributed_report_and_resume_deferre
                                                  project_root=tmp_path / "workspace")).verification_outcome == "verified"
 
     resume = first["resume_deferred"]["arguments"]
-    reopened = Distill(backend.data_dir).revisit(**resume)
+    reopened = tool_handlers.tool_prepare_session_distill(**resume)
     assert reopened["success"] and reopened["distill_status"] == "reviewing", reopened
     assert reopened["source_revision"] == prepared["source_revision"]
     assert reopened["distill_job_id"] != prepared["distill_job_id"]
     assert reopened["deferred_review"]["pending"]
-    reopened_again = Distill(backend.data_dir).revisit(**resume)
+    reopened_again = tool_handlers.tool_prepare_session_distill(**resume)
     assert reopened_again["distill_job_id"] == reopened["distill_job_id"]
     again = {**args, "job_id": reopened["distill_job_id"], "memory_points": [point, todo]}
     duplicate = tool_handlers.tool_finalize_session_distill(**again)
@@ -571,14 +459,15 @@ def test_wrong_revision_binding_is_rejected(device, tmp_path, field):
 def test_another_job_or_project_cannot_reuse_a_read_call(device, tmp_path):
     backend, _, first, _ = _prepare(device, tmp_path, name="first")
     _, _, second, _ = _prepare(device, tmp_path, name="second")
-    args = deepcopy(first["native_evidence"]["read"]["arguments"])
-    args["job_id"] = second["distill_job_id"]
-    result = Distill(backend.data_dir).read(**args)
+    result = tool_handlers.tool_prepare_session_distill(
+        distill_job_id=second["distill_job_id"], native_evidence=_binding(first), run_ingest=False,
+    )
     assert not result["success"]
-    args = deepcopy(first["native_evidence"]["read"]["arguments"])
-    args["project_root"] = str(tmp_path / "other")
-    with pytest.raises(TypeError):
-        Distill(backend.data_dir).read(**args)
+    result = tool_handlers.tool_prepare_session_distill(
+        distill_job_id=first["distill_job_id"], native_evidence=_binding(first), run_ingest=False,
+        project_root=str(tmp_path / "other"),
+    )
+    assert not result["success"]
 
 
 @pytest.mark.parametrize("change", ["append", "delete", "policy", "active", "unknown_liveness", "task_active"])
@@ -618,10 +507,11 @@ def test_unfinished_native_task_is_not_offered_as_completed_evidence(device, tmp
 
 def test_native_read_cannot_also_advance_or_clean_batch(device, tmp_path):
     backend, _, prepared, _ = _prepare(device, tmp_path)
-    args = deepcopy(prepared["native_evidence"]["read"]["arguments"])
-    args.update(batch_id=prepared["batch_id"], cleanup_processed=True, apply_cleanup=True)
-    with pytest.raises(TypeError):
-        Distill(backend.data_dir).read(**args)
+    result = tool_handlers.tool_prepare_session_distill(
+        distill_job_id=prepared["distill_job_id"], native_evidence=_binding(prepared), run_ingest=False,
+        batch_id=prepared["batch_id"], cleanup_processed=True, apply_cleanup=True,
+    )
+    assert not result["success"]
 
 
 def test_source_change_during_projection_returns_no_partial_material(device, tmp_path, monkeypatch):

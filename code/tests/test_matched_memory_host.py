@@ -137,8 +137,8 @@ def test_isolated_device_host_lists_and_prepares_without_a_source_directory(expe
     monkeypatch.setenv("CODEX_HOME", payload["native_root"])
     inventory = workflow.sessions(clients=["codex"])
     assert inventory["scope"] == "all" and len(inventory["sessions"]) == 1, inventory
-    packet = workflow.prepare(sessions=inventory["sessions"], evidence_mode="semantic")
-    assert packet["success"] and packet["session_id"] == payload["session_ids"][0], packet
+    packet = workflow.open(sessions=inventory["sessions"])
+    assert packet["success"] and packet["session"] == payload["session_ids"][0], packet
     assert not (Path(payload["data_dir"]) / "profiles").exists()
     assert source.read_bytes() == original
 
@@ -283,7 +283,7 @@ def test_agent_source_read_is_bounded_and_prepare_uses_isolated_data(experiment,
     assert page["complete"] and page["next_offset"] is None
     assert not canonical_store_path(data).exists()
     assert not (data / "transcript_ledger.sqlite").exists()
-    packet = workflow.prepare(sessions=[selected], project_root=payload["project_root"])
+    packet = workflow.open(sessions=[selected], project_root=payload["project_root"])
     assert packet["success"], packet
     assert (data / "transcript_ledger.sqlite").is_file()
     assert source.exists()

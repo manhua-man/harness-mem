@@ -215,7 +215,8 @@ def test_wake_explicit_project_filter_remains_available(backend, monkeypatch):
     assert "statement" not in candidate
     result = tool_handlers.tool_search_memory(query="sqlite", scope="project", project_name="alpha",
                                        detail="full", read_cursor=candidate["read_cursor"])
-    assert result["memories"] == [{"title": entry.title, "statement": entry.statement}]
+    assert result["memories"] == [{"title": entry.title, "statement": entry.statement,
+                                   "source": {"kind": "repository"}}]
     monkeypatch.setattr(read_wake_handlers, "get_active_project", lambda: "alpha")
     assert tool_handlers.tool_wake(scope="project", current_task="sqlite")["long_term_memory"] == payload["long_term_memory"]
     monkeypatch.setattr(read_wake_handlers, "get_active_project", lambda: None)

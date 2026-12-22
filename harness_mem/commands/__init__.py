@@ -1,42 +1,30 @@
-"""Commands module — CLI implementation entry points."""
+"""Maintenance CLI exports, loaded only when a caller requests a command."""
 
-from harness_mem.commands.doctor import cmd_doctor
-from harness_mem.commands.import_bridge import cmd_import
-from harness_mem.commands.maintenance import (
-    cmd_export_json_snapshot,
-    cmd_migrate_store_v2,
-    cmd_migrate_legacy_accepted,
-    cmd_state_audit,
-)
-from harness_mem.commands.purge import cmd_erase, cmd_purge
-from harness_mem.commands.runtime_reset import cmd_reset_runtime
-from harness_mem.commands.onboarding import cmd_quickstart
-from harness_mem.commands.config_cmds import (
-    cmd_config_get,
-    cmd_config_set,
-    cmd_config_list,
-    cmd_config_validate,
-)
-from harness_mem.commands.integration_cmds import (
-    cmd_install_hook_suite,
-    cmd_transcript_evidence,
-)
+from importlib import import_module
 
-__all__ = [
-    "cmd_export_json_snapshot",
-    "cmd_migrate_store_v2",
-    "cmd_migrate_legacy_accepted",
-    "cmd_config_get",
-    "cmd_config_set",
-    "cmd_config_list",
-    "cmd_config_validate",
-    "cmd_install_hook_suite",
-    "cmd_transcript_evidence",
-    "cmd_doctor",
-    "cmd_import",
-    "cmd_state_audit",
-    "cmd_purge",
-    "cmd_erase",
-    "cmd_reset_runtime",
-    "cmd_quickstart",
-]
+
+_COMMANDS = {
+    "cmd_doctor": "doctor",
+    "cmd_import": "import_bridge",
+    "cmd_export_json_snapshot": "maintenance",
+    "cmd_migrate_store_v2": "maintenance",
+    "cmd_migrate_legacy_accepted": "maintenance",
+    "cmd_state_audit": "maintenance",
+    "cmd_erase": "purge",
+    "cmd_purge": "purge",
+    "cmd_reset_runtime": "runtime_reset",
+    "cmd_quickstart": "onboarding",
+    "cmd_config_get": "config_cmds",
+    "cmd_config_set": "config_cmds",
+    "cmd_config_list": "config_cmds",
+    "cmd_config_validate": "config_cmds",
+    "cmd_install_hook_suite": "integration_cmds",
+    "cmd_transcript_evidence": "integration_cmds",
+}
+__all__ = list(_COMMANDS)
+
+
+def __getattr__(name: str):
+    if name not in _COMMANDS:
+        raise AttributeError(name)
+    return getattr(import_module(f".{_COMMANDS[name]}", __name__), name)

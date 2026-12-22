@@ -19,14 +19,10 @@ _CJK_RUN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]+")
 # Question scaffolding is not a topic. This is lexical matching, not a synonym
 # dictionary or a semantic model; the Agent still reformulates empty queries.
 _QUESTION_WORDS = re.compile(
-    "请问|之前|以前|这个|那个|我们|你们|怎么|如何|什么|哪些|是否|一下|"
+    "请问|之前|以前|已经|这个|那个|我们|你们|怎么|如何|什么|哪些|是否|一下|"
     "可以|需要|问题|解决|处理|记得|记住|了吗|的吗"
 )
 _GENERIC_ACTION_PAIRS = frozenset({"自动", "开启", "关闭", "启用", "停用", "使用", "默认"})
-_QUESTION_BACKGROUND_PAIRS = _GENERIC_ACTION_PAIRS | frozenset({
-    "只有", "想先", "手里", "到底", "接下", "下来", "一回", "回事", "就是",
-    "判断", "不能", "可以", "要求", "需要", "希望", "进行",
-})
 _QUESTION_FRAMING = re.compile(
     r"我想|只想|上次|那次|这次|当时|现在|最后|之后|后来|为什么|接下来|"
     r"能不能|有没有|是不是|能直接|可以直接|光凭|还是|能否|到底|还有|"
@@ -187,14 +183,19 @@ def _term_counts(text: str) -> Counter[str]:
 
 
 def _searchable_fields(entry: KnowledgeEntry) -> tuple[str, str]:
-    """Rank report content, not its repeated attribution boilerplate.
-
-    The readable projection still returns the complete stored statement, so
-    this changes matching only and never removes the speaker/source boundary.
-    """
+    """Rank the authored content independently of attribution metadata."""
     if entry.source_report is not None:
         return entry.source_report.topic_title or "", entry.source_report.text
     return entry.title, entry.statement
+
+
+def _literal_match(entry: KnowledgeEntry, query: str) -> bool:
+    """Support both the displayed body and pre-existing attributed copies."""
+    return bool(query) and query in {
+        entry.title.casefold(), entry.statement.casefold(),
+        _searchable_fields(entry)[1].casefold(),
+        readable_knowledge_statement(entry.statement, entry.source_report).casefold(),
+    }
 
 
 async def search_current_knowledge(
@@ -208,6 +209,7 @@ async def search_current_knowledge(
     expand_long_query: bool = False,
     task_context: str | None = None,
     discovery: dict | None = None,
+    source_kinds: dict[str, tuple[str, ...]] | None = None,
 ) -> list[KnowledgeEntry]:
     """Return only current, separated knowledge with deterministic text ranking."""
 
@@ -215,11 +217,40 @@ async def search_current_knowledge(
         backend,
         project_name=project_name,
         project_root=project_root,
+        source_kinds=source_kinds,
     )
+    return rank_current_knowledge(
+        entries, query=query, project_name=project_name, limit=limit,
+        source_context=source_context, expand_long_query=expand_long_query,
+        data_dir=getattr(backend, "data_dir", None), task_context=task_context,
+        discovery=discovery, source_kinds=source_kinds,
+    )
+
+
+def rank_current_knowledge(
+    entries: list[KnowledgeEntry], *, query: str, project_name: str | None,
+    data_dir: Path | None, limit: int | None = None, source_context: bool = False,
+    expand_long_query: bool = False, task_context: str | None = None,
+    discovery: dict | None = None, source_kinds: dict[str, tuple[str, ...]] | None = None,
+    user_search: bool = False, include_weak: bool = False,
+) -> list[KnowledgeEntry]:
+    """Rank an already scoped snapshot. Only Search opts into question recovery."""
+    natural = expand_long_query and is_natural_question(query)
+    # Keep source comparison, explicit task recall and literal lookups unchanged.
+    chinese_question = (
+        user_search and expand_long_query and not source_context and task_context is None
+        and _unwrap_query_term(query) == query and bool(_CJK_RUN.search(query))
+        and (natural or (query.endswith(("?", "？")) and bool(_CJK_DIRECT_QUESTION.search(query))
+                         and bool(_cjk_query_pairs(query))))
+    )
+    # Mark weak matches locally. Prune only after both routes have ranked
+    # the original candidates, so a second signal can rescue a weak one.
+    filter_weak = chinese_question and not include_weak
+    weak: set[str] = set()
     count_terms = None
     exact: list[KnowledgeEntry] = []
     if not query.strip():
-        ranked = sorted(entries, key=lambda entry: (entry.title, entry.project_name, entry.id))
+        ranked = sorted(entries, key=lambda entry: (entry.title, entry.effective_project, entry.id))
     else:
         counts_by_text: dict[str, Counter[str]] = {}
 
@@ -233,13 +264,12 @@ async def search_current_knowledge(
 
         count_terms = cached_term_counts
         ranked = _rank_current_entries(entries, query, count_terms=count_terms,
-                                       source_context=source_context)
+                                       source_context=source_context or natural or chinese_question,
+                                       chinese_question=chinese_question,
+                                       weak_matches=weak if filter_weak else None)
         if not ranked:
             ranked = _rank_conjoined_topics(entries, query, count_terms=count_terms)
         if expand_long_query and not source_context:
-            expanded = _rank_long_query_candidates(entries, query)
-            expanded_ids = {id(entry) for entry in expanded}
-            ranked = expanded + [entry for entry in ranked if id(entry) not in expanded_ids]
             focused = _rank_focused_compound_candidates(entries, query, count_terms=count_terms)
             if focused:
                 # Give the named-subject channel a chance without hiding
@@ -256,21 +286,22 @@ async def search_current_knowledge(
         # for readback, including a report's attribution. Preserve that literal
         # lookup without using shared report boilerplate as a relevance signal.
         exact_query = query.strip().casefold()
-        exact = [entry for entry in entries if exact_query in {
-            entry.title.strip().casefold(), entry.statement.strip().casefold(),
-            readable_knowledge_statement(entry.statement, entry.source_report).strip().casefold(),
-        }]
+        exact = [entry for entry in entries if _literal_match(entry, exact_query)]
         if exact:
             exact_objects = {id(entry) for entry in exact}
             ranked = exact + [entry for entry in ranked if id(entry) not in exact_objects]
-    if task_context is not None or (expand_long_query and is_natural_question(query)):
+    if task_context is not None or natural or chinese_question:
         from harness_mem.embedding.current_semantic import semantic_discovery
 
-        namespace = str(Path(backend.data_dir).resolve())
+        if data_dir is None:
+            raise ValueError("Semantic discovery requires a data directory.")
+        namespace = str(Path(data_dir).resolve())
+        similarities: dict[str, float] = {}
         semantic = semantic_discovery(
             [(entry.id, "\n".join(_searchable_fields(entry))) for entry in entries],
             query=query, task_context=task_context or "", namespace=namespace,
-            **({"minimum_score": 0.65} if task_context is None else {}),
+            **({"minimum_score": 0.55 if chinese_question else 0.65} if task_context is None else {}),
+            **({"candidate_scores": similarities} if filter_weak else {}),
         )
         if discovery is not None:
             discovery.update(
@@ -281,6 +312,16 @@ async def search_current_knowledge(
             by_id = {entry.id: entry for entry in entries}
             semantic_entries = [by_id[identity] for identity in semantic.ordered_ids if identity in by_id]
             if task_context is None:
+                if filter_weak:
+                    # An independent lexical match corroborates a semantic
+                    # neighbor. For semantic-only hits, keep the stronger half
+                    # of the score range above admission, or any strong match.
+                    weak.difference_update(semantic.ordered_ids)
+                    if similarities:
+                        lexical = {entry.id for entry in ranked}
+                        floor = min(0.65, (0.55 + max(similarities.values())) / 2)
+                        weak.update(key for key, score in similarities.items()
+                                    if key not in lexical and score < floor)
                 # A match in both channels should outrank a stray literal span
                 # from another project. Keep both independent discovery routes.
                 scores: dict[str, float] = {}
@@ -293,26 +334,76 @@ async def search_current_knowledge(
                 combined = semantic_entries + [entry for entry in ranked if entry.id not in semantic_ids]
             # Preserve literal readback priority even when semantic discovery participates.
             exact_query = query.strip().casefold()
-            exact = [entry for entry in combined if exact_query and exact_query in {
-                entry.title.strip().casefold(), entry.statement.strip().casefold(),
-                readable_knowledge_statement(entry.statement, entry.source_report).strip().casefold(),
-            }]
+            exact = [entry for entry in combined if _literal_match(entry, exact_query)]
             exact_ids = {entry.id for entry in exact}
             ranked = exact + [entry for entry in combined if entry.id not in exact_ids]
     parts = question_parts(query) if expand_long_query and not source_context else []
     if parts:
         prioritized = _prioritize_question_parts(
             entries, ranked, parts, count_terms=count_terms or _term_counts, discovery=discovery,
+            weak_matches=weak,
         )
         exact_objects = {id(entry) for entry in exact}
         ranked = exact + [entry for entry in prioritized if id(entry) not in exact_objects]
-    results = _deduplicate_current(ranked, across_projects=project_name is None)
+    results = _deduplicate_current(ranked, across_projects=project_name is None, source_kinds=source_kinds)
+    if chinese_question and not exact:
+        if not parts and len(results) > 1:
+            _rerank_by_passage(results, query)
+        if weak:
+            results = [entry for entry in results if entry.id not in weak]
     return results if limit is None else results[: max(0, int(limit))]
+
+
+def _passage_terms(query: str) -> set[str]:
+    topic = _QUESTION_FRAMING.sub(" ", _CJK_DIRECT_QUESTION.sub(" ", query))
+    return _cjk_query_pairs(topic) | (set(_WORD.findall(query.casefold())) - _ENGLISH_QUESTION_WORDS)
+
+
+def _passage_matches(text: str, terms: set[str]) -> set[str]:
+    return terms.intersection(_WORD.findall(text.casefold())) | {
+        t for t in terms if _CJK_RUN.fullmatch(t) and t in text
+    }
+
+
+def _rerank_by_passage(results: list[KnowledgeEntry], query: str) -> None:
+    """Prefer a joint explanation over scattered mentions, without changing recall."""
+    terms = _passage_terms(query)
+    if len(terms) < 2:
+        return
+
+    def evidence(entry: KnowledgeEntry) -> tuple[set[str], list[set[str]]]:
+        passages = [_passage_matches(text, terms) for field in _searchable_fields(entry)
+                    for text in re.split(r"[。！？；\n]|(?<=[.!?])\s+", field) if text]
+        return set().union(*passages), passages
+
+    # One backward pass. Each displaced neighbor moves down at most one
+    # position. Keep ties, semantic-only matches and different topics stable.
+    lower = evidence(results[-1])
+    for i in range(len(results) - 2, -1, -1):
+        upper = evidence(results[i])
+        hits, passages = upper
+        strongest = max(map(len, passages), default=0)
+        if len(hits) >= 2 and any(hits <= group and len(group) > strongest for group in lower[1]):
+            results[i], results[i + 1] = results[i + 1], results[i]
+        else:
+            lower = upper
+
+
+def passage_preview(query: str, body: str, length: int) -> str:
+    """Show the densest overlapping window, marking each clipped end."""
+    terms = _passage_terms(query)
+    step = max(1, length // 2)
+    last = len(body) - length
+    starts = (min(i, last) for i in range(0, last + step, step))
+    start = max(starts, key=lambda i: len(_passage_matches(body[i:i + length], terms)))
+    end = start + length
+    return ("…" if start else "") + body[start:end].strip() + ("…" if end < len(body) else "")
 
 
 def _prioritize_question_parts(
     entries: list[KnowledgeEntry], overall: list[KnowledgeEntry], parts: list[str],
     *, count_terms: Callable[[str], Counter[str]], discovery: dict | None,
+    weak_matches: set[str],
 ) -> list[KnowledgeEntry]:
     """Give each explicit part first-page space, using the full question as context."""
     # Fuse whole-question and part rankings before pagination. A literal
@@ -326,11 +417,13 @@ def _prioritize_question_parts(
     for part in parts:
         matches = _rank_current_entries(entries, part, count_terms=count_terms)
         if not matches:
-            matches = _rank_long_query_candidates(entries, part)
-        if not matches:
             # A follow-up without its subject can share a few meaningful
             # terms with a leading result while missing the standalone cutoff.
             matches = _rank_current_entries(overall[:6], part, count_terms=count_terms, source_context=True)
+        if matches:
+            # A short independent request can look weak against the full
+            # question. Keep its best match, even without diagnostics.
+            weak_matches.discard(matches[0].id)
         for rank, entry in enumerate(matches, 1):
             key = (entry.project_name, entry.id)
             scores[key] = scores.get(key, 0.0) + 1 / (12 + rank)
@@ -347,58 +440,6 @@ def _prioritize_question_parts(
     return [by_id[key] for key in sorted(by_id, key=scores.__getitem__, reverse=True)]
 
 
-def _rank_long_query_candidates(
-    entries: list[KnowledgeEntry], query: str,
-) -> list[KnowledgeEntry]:
-    """Find local textual overlaps in long tasks, without judging relevance.
-
-    A long request can discuss several topics, so a single old fact cannot be
-    required to match half of the whole request. This broadens candidate
-    discovery only for read callers that request it; write/assimilation context
-    and short literal searches keep their existing ranking. Spans and scores
-    are lexical hints, not evidence that a memory applies to a task.
-    """
-    if not is_long_query(query):
-        return []
-    topic = _QUESTION_WORDS.sub(" ", _QUESTION_FRAMING.sub(" ", query)).casefold()
-    grams = {run[start:start + size] for run in _CJK_RUN.findall(topic)
-             for start in range(len(run) - 1) for size in range(2, min(6, len(run) - start) + 1)}
-    grams.difference_update(_QUESTION_BACKGROUND_PAIRS)
-    words = set(_WORD.findall(topic)) - _ENGLISH_QUESTION_WORDS
-    matches: list[tuple[set[str], set[str]]] = []
-    frequencies: Counter[str] = Counter()
-
-    def match(field: str) -> set[str]:
-        field = field.casefold()
-        return {gram for gram in grams if gram in field} | (words & set(_WORD.findall(field)))
-
-    for entry in entries:
-        title, statement = _searchable_fields(entry)
-        title_matches, body_matches = match(title), match(statement)
-        frequencies.update(title_matches | body_matches)
-        matches.append((title_matches, body_matches))
-
-    weights = {term: log1p(len(entries) / (frequency + 1)) * (1 + min(3, max(0, len(term) - 2)) * 0.45)
-               for term, frequency in frequencies.items()}
-
-    def strongest(terms: set[str], limit: int) -> float:
-        # Give a matched phrase one contribution, even if it contains several
-        # matching n-grams. Cap contributions from long historical reports.
-        retained = [weights[term] for term in terms
-                    if not any(term != other and term in other for other in terms)]
-        return sum(sorted(retained, reverse=True)[:limit])
-
-    scored = []
-    for entry, (title_matches, body_matches) in zip(entries, matches):
-        shared = title_matches | body_matches
-        if len(shared) < 2 and not any(len(term) >= 3 for term in shared):
-            continue
-        score = 1.4 * strongest(title_matches, 5) + strongest(body_matches, 7)
-        scored.append((entry, score))
-    scored.sort(key=lambda item: (-item[1], item[0].title, item[0].project_name, item[0].id))
-    return [entry for entry, _ in scored]
-
-
 def _rank_focused_compound_candidates(
     entries: list[KnowledgeEntry], query: str,
     *, count_terms: Callable[[str], Counter[str]],
@@ -413,7 +454,7 @@ def _rank_focused_compound_candidates(
     if focused is None:
         return []
     subject, topic = focused
-    project_entries = [entry for entry in entries if entry.project_name.casefold() == subject]
+    project_entries = [entry for entry in entries if entry.effective_project.casefold() == subject]
     streams: list[list[KnowledgeEntry]] = []
     for index in range(len(topic) - 1):
         pair = topic[index:index + 2]
@@ -468,10 +509,12 @@ def _rank_conjoined_topics(
 def _rank_current_entries(
     entries: list[KnowledgeEntry], query: str,
     *, count_terms: Callable[[str], Counter[str]] | None = None,
-    source_context: bool = False,
+    source_context: bool = False, chinese_question: bool = False,
+    weak_matches: set[str] | None = None,
 ) -> list[KnowledgeEntry]:
     count_terms = _term_counts if count_terms is None else count_terms
-    query_pairs = _cjk_query_pairs(query)
+    topic = _QUESTION_FRAMING.sub(" ", _CJK_DIRECT_QUESTION.sub(" ", query)) if chinese_question else query
+    query_pairs = _cjk_query_pairs(topic)
     query_words = _WORD.findall(query.casefold())
     words = set(query_words)
     terms = words.copy()
@@ -502,6 +545,8 @@ def _rank_current_entries(
             quoted_identifiers.update(_WORD.findall(match.group(1).casefold()))
     terms.update(quoted_identifiers)
     explicit_identifiers.update(quoted_identifiers)
+    if chinese_question:
+        explicit_identifiers.update(_question_subjects(query) & terms)
     terms.update(query_pairs)
     single = _unwrap_query_term(query.strip()).strip()
     if len(single) == 1 and _CJK_RUN.fullmatch(single):
@@ -549,6 +594,14 @@ def _rank_current_entries(
         (entry.title.casefold(), " ".join(entry.statement.casefold().split())): content
         for entry, content in zip(entries, contents)
     }
+    # Estimate single-character support over distinct facts in the selected
+    # scope. A single fact gives no information about character rarity.
+    rare_chars: set[str] = set()
+    if chinese_question and len(documents) > 1:
+        chars = set("".join(query_pairs))
+        counts = Counter(char for doc in documents.values() for char in chars.intersection(doc))
+        rare_chars = {char for char, count in counts.items() if count <= max(1, len(documents) // 4)}
+
     # Unrelated projects must not turn a shared background word into a rare
     # topic. Measure discrimination within this query's matching documents.
     documents = {
@@ -565,18 +618,17 @@ def _rank_current_entries(
             distinctive_terms.add(term)
 
     scored = []
+    secondary = []
     for entry, (raw_title, raw_statement), (title, _statement), content in zip(
         entries, searchable_fields, fields, contents,
     ):
         matches = terms.intersection(content)
         pairs = matches.intersection(query_pairs)
-        # Preserve the Chinese partial-match guard. A complete meaningful run
-        # (including a two-character keyword) can also establish a topic.
+        # A question or transcript may span multiple topics. Two matching
+        # pairs can surface a candidate even when most of the prose differs.
         if not (
-            (len(pairs) >= 2 and len(pairs) * 2 >= len(query_pairs))
-            # A complete multi-topic source need not fit inside one old fact.
-            # This opt-in only recalls context, never verifies or selects truth.
-            or (source_context and len(pairs) >= 2)
+            (len(pairs) >= 2 and (source_context or len(pairs) * 2 >= len(query_pairs)))
+            or (chinese_question and pairs and matches - pairs)
             or any(
                 (len(run) > 2 or len(query_pairs) <= 2
                  or run == entry.title.strip())
@@ -584,6 +636,18 @@ def _rank_current_entries(
                 for run in cjk_runs
             )
         ):
+            # For reordered words, require a separate uncommon character
+            # in addition to the pair, with at least one cue in the title.
+            if len(pairs) == 1 and rare_chars and matches == pairs:
+                pair = next(iter(pairs))
+                support = rare_chars.intersection(content).difference(pair)
+                # If only a single character points at the title, it must
+                # belong to the same phrase, not a different question clause.
+                title_support = support.intersection(title)
+                if support and (pair in title or len(title_support) >= 2 or any(
+                    char + pair in topic or pair + char in topic for char in title_support
+                )):
+                    secondary.append((entry, weights[pair], pair in title, len(support)))
             matches.difference_update(query_pairs)
         matched = [term for term in ordered_terms if term in matches]
         coverage = sum(weights[term] for term in matched)
@@ -602,7 +666,8 @@ def _rank_current_entries(
     # A full-term reference must not displace a short answer such as "Lease
     # timeout: Fourteen days". The relative check only filters weaker isolated
     # words such as the product name in a more specific Quickstart question.
-    cutoff = max((item[1] for item in scored), default=0) / 2
+    best_coverage = max((item[1] for item in scored), default=0)
+    cutoff = best_coverage / 2
     # Explicit identifiers and terms unique to one fact remain independent topics.
     # A many-word match elsewhere must not suppress its only current fact.
     admitted = [item for item in scored if item[1] >= cutoff or item[5] >= 2 or item[6]]
@@ -615,11 +680,30 @@ def _rank_current_entries(
         and item[0].title.strip().casefold() != single.casefold()
         and bool(item[7].intersection(compound_terms))
     )]
+    if weak_matches is not None and compound_terms:
+        # A name by itself is weak only when more specific hits already
+        # cover it. Keep independent names and give title matches more room.
+        for entry, coverage, relevance, _, _, size, named, hits in admitted:
+            if size == 1 and hits <= compound_terms:
+                # An anchored fact may rephrase the rest of the question.
+                # Require some additional, non-common content in that case.
+                title, statement = _searchable_fields(entry)
+                if not rare_chars.intersection(title + statement):
+                    weak_matches.add(entry.id)
+            elif not named and coverage < best_coverage / 3 and relevance < cutoff:
+                weak_matches.add(entry.id)
+        for entry, weight, _, _ in secondary:
+            if weight < cutoff:
+                weak_matches.add(entry.id)
     admitted.sort(key=lambda item: (
         -item[2], -item[1], -item[3], -item[4],
-        item[0].title, item[0].project_name, item[0].id,
+        item[0].title, item[0].effective_project, item[0].id,
     ))
-    return [item[0] for item in admitted]
+    # Weak evidence must not displace a direct hit or raise its cutoff.
+    secondary.sort(key=lambda item: (
+        -item[1], -item[2], -item[3], item[0].title, item[0].effective_project, item[0].id,
+    ))
+    return [item[0] for item in admitted] + [row[0] for row in secondary]
 
 
 async def list_current_knowledge(
@@ -628,6 +712,7 @@ async def list_current_knowledge(
     project_name: str | None = None,
     limit: int | None = None,
     project_root: str | Path | None = None,
+    source_kinds: dict[str, tuple[str, ...]] | None = None,
 ) -> list[KnowledgeEntry]:
     """Return current knowledge, optionally filtered to an explicit project."""
 
@@ -635,12 +720,20 @@ async def list_current_knowledge(
         backend,
         project_name=project_name,
         project_root=project_root,
+        source_kinds=source_kinds,
     )
+    return browse_current_knowledge(entries, project_name=project_name, source_kinds=source_kinds, limit=limit)
+
+
+def browse_current_knowledge(
+    entries: list[KnowledgeEntry], *, project_name: str | None, limit: int | None = None,
+    source_kinds: dict[str, tuple[str, ...]] | None = None,
+) -> list[KnowledgeEntry]:
     ordered = sorted(
         entries,
-        key=lambda entry: (entry.module_path, entry.title, entry.project_name, entry.id),
+        key=lambda entry: (entry.module_path, entry.title, entry.effective_project, entry.id),
     )
-    results = _deduplicate_current(ordered, across_projects=project_name is None)
+    results = _deduplicate_current(ordered, across_projects=project_name is None, source_kinds=source_kinds)
     return results if limit is None else results[: max(0, int(limit))]
 
 
@@ -649,14 +742,20 @@ async def _current_entries(
     *,
     project_name: str | None,
     project_root: str | Path | None,
+    source_kinds: dict[str, tuple[str, ...]] | None = None,
 ) -> list[KnowledgeEntry]:
     """Use the current-knowledge owner without workspace or profile resolution."""
 
-    return await backend.structured_store.knowledge_store.list_entries(project_name, project_root=project_root)
+    store = backend.structured_store.knowledge_store
+    entries = await store.list_entries(project_name, project_root=project_root, by_owner=True)
+    if source_kinds is not None:
+        source_kinds.update(await store.source_kinds_by_entry(entries))
+    return entries
 
 
 def _deduplicate_current(
     entries: list[KnowledgeEntry], *, across_projects: bool = False,
+    source_kinds: dict[str, tuple[str, ...]] | None = None,
 ) -> list[KnowledgeEntry]:
     """Keep one deterministic representative of identical facts within a project.
 
@@ -673,7 +772,7 @@ def _deduplicate_current(
     seen: set[tuple[object, ...]] = set()
     for entry in entries:
         key: tuple[object, ...] = (
-            (entry.project_name,) if across_projects
+            (entry.effective_project,) if across_projects
             else tuple(part.casefold().strip() for part in entry.module_path),
             entry.title.casefold().strip(),
             " ".join(entry.statement.casefold().split()),
@@ -682,6 +781,8 @@ def _deduplicate_current(
             report = entry.source_report
             key = (*key, report.source_id, report.source_revision, report.speaker,
                    tuple(report.exchange_indexes), report.period, report.session_id)
+        elif source_kinds is not None:
+            key = (*key, source_kinds.get(entry.id, ()))
         if key in seen:
             continue
         seen.add(key)

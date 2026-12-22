@@ -277,6 +277,7 @@ _TABLE_SCHEMAS = {
 _COLUMN_MIGRATIONS = {
     "observations": {
         "compacted": "INTEGER NOT NULL DEFAULT 0",
+        "text_pending": "INTEGER NOT NULL DEFAULT 0",
     },
     "memory_entries": {
         "status": "TEXT NOT NULL DEFAULT 'pending'",
@@ -416,6 +417,8 @@ class SQLiteIndex:
             """)
             self._ensure_columns(conn, table_name)
         self._ensure_verbatim_exact_index(conn)
+        conn.execute("CREATE INDEX IF NOT EXISTS observations_pending_text "
+                     "ON observations(id) WHERE text_pending=1")
         self._ensure_suggestion_candidate_indexes(conn)
         conn.commit()
 

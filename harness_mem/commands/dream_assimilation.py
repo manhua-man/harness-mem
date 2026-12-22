@@ -28,6 +28,7 @@ from harness_mem.autonomous.models import (
     DREAM_SOURCE_RECHECK_CONTRACT,
     verification_scope_status,
 )
+from harness_mem.core.schemas.knowledge import entry_version_snapshot as _entry_version_snapshot
 from harness_mem.commands.evidence_admission import (
     reopen_dream_knowledge_sources,
     validate_knowledge_sources,
@@ -37,7 +38,6 @@ from harness_mem.commands.knowledge_assimilation import (
 )
 from harness_mem.commands.separated_assimilation import (
     prove_supplied_final_scope,
-    target_version,
     validate_knowledge_module_path,
 )
 from harness_mem.core.schemas.source_report import (
@@ -207,18 +207,6 @@ def prepare_dream_assimilation(
         project_name=project_name, project_root=root, run_id=run_id,
         signal_kind=signal_kind, candidates=tuple(candidates),
     )
-
-
-def _entry_version_snapshot(entry: KnowledgeEntry) -> dict[str, Any]:
-    snapshot = {
-        "id": entry.id,
-        "title": entry.title,
-        "statement": entry.statement,
-        "topic_path": list(entry.module_path),
-        "source_report": source_report_snapshot(entry.source_report),
-    }
-    snapshot["version"] = target_version(snapshot)
-    return snapshot
 
 
 def _scope_decision_for_outputs(

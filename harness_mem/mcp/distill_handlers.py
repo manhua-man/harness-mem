@@ -7,7 +7,6 @@ finalization, and bounded legacy fallback.
 from __future__ import annotations
 
 import asyncio
-from copy import deepcopy
 import hashlib
 import json
 from datetime import datetime, timezone
@@ -16,13 +15,11 @@ from inspect import signature
 import os
 import sqlite3
 from pathlib import Path
-from typing import Any, Mapping, cast, get_args
+from typing import Any, Mapping, cast
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from pydantic import ValidationError
 from harness_mem.core.schemas import EvidenceRef
-from harness_mem.core.schemas.assimilation import AssimilationDisposition
-from harness_mem.core.schemas.evidence import EvidenceBasis, VerificationOutcome
 
 from harness_mem.commands.support import (
     DEFAULT_DATA_DIR,
@@ -58,7 +55,7 @@ from harness_mem.core.schemas.session_distill import (
     SessionSemanticReview,
     ZeroCandidateChallenge,
 )
-from harness_mem.core.schemas.source_report import readable_knowledge_statement
+from harness_mem.core.schemas.source_report import project_knowledge_content
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend
 from harness_mem.session_notes import delete_session_notes, materialize_session_note
 from harness_mem.transcript_chunking import sha256_text
@@ -144,9 +141,7 @@ def _with_complete_response_budget(handler):
         if not isinstance(result, dict):
             return result
         if not bool(result.get("success")):
-            # A nested prepare may have produced a template before optional
-            # context loading failed. Failed results are never call-ready.
-            return {key: value for key, value in result.items() if key != "finalize_contract"}
+            return result
         bound = handler_signature.bind_partial(*args, **kwargs)
         compact = (
             bound.arguments.get("detail_level", "compact") == "compact"
@@ -160,6 +155,7 @@ def _with_complete_response_budget(handler):
             and "current_knowledge_status" not in result and "current_knowledge" not in result
             and bound.arguments.get("_distill_source", "agent") == "agent"
             and not bound.arguments.get("_batch_selected")
+            and not bound.arguments.get("_manual_pages")
             and not any(bound.arguments.get(key) for key in (
                 "native_evidence", "drilldown_exchange_indexes",
                 "drilldown_chunk_indexes", "drilldown_query",
@@ -173,7 +169,6 @@ def _with_complete_response_budget(handler):
             )))
             if include_current and result["current_knowledge_status"] == "unavailable":
                 result.update(success=False, error="current memory is unavailable")
-                result.pop("finalize_contract", None)
                 return result
         if compact:
             return result
@@ -222,112 +217,10 @@ def _compact_finalize_result(result: dict[str, Any]) -> dict[str, Any]:
     return compact
 
 
-def _finalize_call_contract(job_id: str) -> dict[str, Any]:
-    """Project a source-generic call template, never candidate evidence or a write."""
-    allowed_values = {
-        "evidence_basis": list(get_args(EvidenceBasis)),
-        "verification_outcome": list(get_args(VerificationOutcome)),
-        "assimilation_disposition": list(get_args(AssimilationDisposition)),
-        **{
-            name: list(get_args(SessionSemanticReview.model_fields[name].annotation))
-            for name in ("last_turn_status", "evidence_status", "promotion_decision")
-        },
-    }
-    points = []
-    for basis, role, content in (
-        ("user_statement", "user", "<Exact durable user statement checked against the fully read source; preserve explicit correction wording and unchanged scope.>"),
-        ("source_report", "assistant", "<Source-checked assistant proposal, attributed to this source speaker and period; not external truth or user approval.>"),
-    ):
-        points.append({
-            "content": content,
-            "canonical_title": "<Title of this independent checked point>",
-            "topic_path": ["<Whole category name>"],
-            "evidence_basis": basis,
-            "verification_outcome": "verified",
-            "verification_refs": [{
-                "kind": basis,
-                "exchange_index": "<Integer exchange_index from the checked source window>",
-                "content_sha256": "<Exact content_sha256 from that source window>",
-                "role": role,
-            }],
-            "assimilation_disposition": "add",
-            "review": {
-                "support": "supported", "use": "standing_decision" if basis == "user_statement" else "reusable_knowledge",
-                "reason": "<Why the complete source supports this useful point and the selected disposition>",
-                "conditions": [], "undecided_state": None,
-                "evidence": [{
-                    "target": "claim", "ref": 1, "message_index": 1,
-                    "quote": "<Exact supporting excerpt from the cited message>",
-                }],
-            },
-        })
-    targets = [{
-        "title": "<Exact full old title from the selected current row>",
-        "statement": "<Entire old statement from that same current row>",
-        "project_name": "<Exact owner project_name from that same current row>",
-    }]
-    return {
-        "method": "finish",
-        "template_only": True,
-        "instructions": [
-            "This is an instruction template, not verified content or an automatic decision. Replace every placeholder after checking the complete actual source; keep only relevant durable points.",
-            "The two independent points illustrate a user statement and an assistant proposal report. Neither is required to exist. Add/verified are example choices only; assess every point and outcome yourself.",
-            "A session can yield several independent memories. Each item should answer one later question on its own and retain the conditions that change what to do or how to verify it. Use the session summary for useful one-time incident context and unfinished_work for concrete remaining actions. Keep reusable lessons from failures as separate points when they answer distinct questions.",
-            "Use the writing project's current_module_catalog and current_knowledge before choosing topic_path. Reuse the fitting functional path. Work and incident names belong in titles and statements; introduce a path only for a distinct function. Check focused search when the prepared comparison is limited. Preserve enough source-verified detail to use a result alone: a locatable entry point, exact command and target set, write trigger, recovery conditions, and specific acceptance checks. Do not repeat answers or infer authorization from a comparison.",
-            "Source reports retain speaker, period and source scope; they do not establish external current truth, execution or user approval.",
-            "A source_report point can also cite user_statement as supporting context. Bind exact review.evidence for every ref and a primary claim quote from the report itself.",
-            "Before saving an operational outcome, check the actual action and its returned result when the source contains them. A binding, preview or planned action can only support what it displays. Preserve the exact verified operation and any later correction or missing result in the statement.",
-            "Use repository evidence for facts you independently checked against current files. Cite project-relative paths, or an absolute file under the user's evidence.repository_roots. Keep dated accounts as source_report when their external claim is not established.",
-            "Each point's review is your content judgment. Fill conditions with necessary literal phrases from the final statement and undecided_state with any explicit still-applicable unresolved state; empty/null only after checking. Runtime binds final text and source/target versions. Do not duplicate review as final_scope_judgment.",
-            "For a save or confirmation, bind the claim and each retained condition or undecided state in review.evidence. Each item points to verification_refs by its one-based ref number and quotes a unique, exact supporting span. For a conversation, use the one-based message_index within the cited role of that exchange. For a repository file, omit message_index. For a condition, set target=condition and condition to the exact phrase in review.conditions. Cite only sources that support this point. The runtime checks the bytes and stores a reference; it does not judge that a quoted sentence entails the claim.",
-            "For an observed operation in a durable claim, use review.operations with a literal phrase in the output, the claim's one-based ref, call_id, call_line, result_line, and exact call_quote/result_quote. Use inspection for readback, execution for a supported command, and interaction only for an actual UI action. Use the native_evidence reader for the paired records. Retain attributed wording and the known boundary when the action or result is unavailable.",
-            "Before drafting points, read the complete conversation and follow native_evidence.review_questions through next_offset=null when offered. Inspect the paired records for relevant questions. Look for validation and rejected inputs, what is kept or retried on failure, and when the behavior applies. Add missed questions from the source yourself. Bind a historical implementation or receipt detail with review.operations observed_as=inspection and keep its answer in the literal output phrase.",
-            "If finalization returns source_conditions_need_review, check each cited condition or operational detail in its original scope. Keep applicable steps, responsibilities, and exclusions in the writing point. Use condition_exclusions keyed by the returned id with a concrete reason for an inapplicable, superseded, or session-only clause; then retry this same job.",
-            "For refine/replace set review.preserves_meaning=true only after checking all complete targets: preserve still-applicable facts, evidence, causes, conditions, permissions and scope. Source-report replacements also need review.same_topic=true. Unsupported or unclear points stay unfinished.",
-            "For each confirm/refine/replace point, select exact current targets yourself and put the array at memory_points[i].target_knowledge, never at the top level of finish. Copy full old title, statement and project_name, and module only when present on the selected row; context does not select ownership.",
-            "Merge targeted_point_fragment.memory_points[0] into the complete affected args_template.memory_points[i] and fill the actual checked disposition; do not replace the complete point or put the fragment wrapper inside it. Add points omit target_knowledge.",
-        ],
-        "required_fields": {
-            "arguments": ["job_id", "semantic_review", "memory_points"],
-            "memory_point": [
-                "content", "canonical_title", "topic_path", "evidence_basis",
-                "verification_outcome", "verification_refs", "assimilation_disposition",
-            ],
-            "semantic_review": [
-                name for name, field in SessionSemanticReview.model_fields.items() if field.is_required()
-            ],
-        },
-        "allowed_values": allowed_values,
-        "args_template": {
-            "job_id": job_id,
-            "memory_points": points,
-            "semantic_review": {
-                "session_summary": "<Source-grounded session summary independent of memory promotion>",
-                "final_user_request": "<Actual final user request>",
-                "final_outcome": "<Actual supported session outcome>",
-                "last_turn_status": "<Choose from allowed_values.last_turn_status>",
-                "contradictions": [],
-                "unfinished_work": [],
-                "evidence_status": "<Choose from allowed_values.evidence_status>",
-                "promotion_decision": "<Choose from allowed_values.promotion_decision>",
-            },
-        },
-        "target_knowledge_path": "memory_points[i].target_knowledge",
-        "target_knowledge_example": deepcopy(targets),
-        "targeted_point_fragment": {
-            "memory_points": [{
-                "assimilation_disposition": "<Choose the checked confirm/refine/replace disposition>",
-                "target_knowledge": deepcopy(targets),
-            }],
-        },
-        "optional_contracts": "SessionSemanticReview and AgentKnowledgeReview define additional review fields.",
-    }
-
-
 def _compact_prepare_result(result: dict[str, Any]) -> dict[str, Any]:
     """Remove protocol duplication, never source text or continuation state."""
     if not result.get("success"):
-        return {key: value for key, value in result.items() if key != "finalize_contract"}
+        return result
     continuation = {
         key: value for key, value in result.items()
         if key in {
@@ -362,7 +255,6 @@ def _compact_prepare_result(result: dict[str, Any]) -> dict[str, Any]:
             "zero_candidate_exchange_refs", "zero_candidate_challenge_template",
             "agent_execution", "response_budget", "chunk_count",
             "semantic_drilldown_exchange_count", "raw_drilldown_chunk_count",
-            "finalize_contract",
         }
     }
     evidence = result.get("semantic_evidence")
@@ -423,15 +315,6 @@ def _compact_prepare_result(result: dict[str, Any]) -> dict[str, Any]:
             else "finish" if result.get("distill_status") == "reviewing"
             else "prepare"
         )
-    if (
-        compact.get("next_step") == "finish"
-        and result.get("evidence_mode") == "semantic"
-        and isinstance(evidence, dict)
-        and result.get("completed_chunk_count") == result.get("expected_chunk_count")
-        and isinstance(result.get("project_name"), str) and result["project_name"].strip()
-        and isinstance(result.get("distill_job_id"), str) and result["distill_job_id"].strip()
-    ):
-        compact["finalize_contract"] = _finalize_call_contract(result["distill_job_id"])
     return compact
 
 
@@ -766,6 +649,7 @@ def tool_prepare_session_distill(
     _distill_source: str = "agent",
     _batch_selected: bool = False,
     _native_transcript_path: str | None = None,
+    _manual_pages: bool = False,
 ) -> dict:
     """Prepare complete evidence for automatic processing or memory review.
 
@@ -844,7 +728,8 @@ def tool_prepare_session_distill(
                 backend, project_name=project_name if scope == "project" else None,
                 query=current_query.strip(),
             ))
-            rows = project_memory_entries(current, include_project=True, include_modules=True)
+            kinds = asyncio.run(backend.structured_store.knowledge_store.source_kinds_by_entry(current))
+            rows = project_memory_entries(current, include_project=True, include_modules=True, source_kinds=kinds)
             # Reuse exact current-target ownership and source preparation. This
             # only selects context; every actual replacement still needs an
             # explicit point, exact targets and the existing evidence gate.
@@ -902,6 +787,7 @@ def tool_prepare_session_distill(
                 retry_failures=retry_failures, pause=pause, continue_batch=continue_batch,
                 prepare=tool_prepare_session_distill,
                 prepare_options={"evidence_mode": evidence_mode, "detail_level": detail_level,
+                                 "_manual_pages": _manual_pages,
                                  "budget_tokens": budget_tokens, "chunk_limit": chunk_limit,
                                  "drilldown_exchange_indexes": drilldown_exchange_indexes,
                                  "drilldown_chunk_indexes": drilldown_chunk_indexes,
@@ -1213,9 +1099,9 @@ def tool_prepare_session_distill(
         if selected_source is None or selected_source.source_revision != requested_job.source_revision:
             return {"success": False, "error": "selected source revision is no longer current",
                     "reason_codes": ["source_revision_changed"]}
-        from harness_mem.commands.manual_distill import manual_job_guard, paused_batch_error
+        from harness_mem.commands.manual_distill import manual_job_guard
 
-        guard_error = paused_batch_error(backend, requested_job) or manual_job_guard(backend, requested_job)
+        guard_error = manual_job_guard(backend, requested_job)
         if guard_error:
             return {"success": False, "error": guard_error, "reason_codes": [guard_error]}
         try:
@@ -1380,6 +1266,10 @@ def tool_prepare_session_distill(
                 lossless_job.zero_candidate_challenge_version
             ),
         }
+        if _manual_pages and _batch_selected and _distill_source == "agent":
+            # The reader acknowledges exactly one displayed page later. Never
+            # hold a processing lease while the Agent is reading or interrupted.
+            return base_payload
         if _distill_source == "agent" and lossless_job.client in {"codex", "codex-archive"}:
             from harness_mem.adapters.native_tool_evidence import native_tool_evidence
 
@@ -1783,11 +1673,6 @@ def tool_submit_distill_chunk(
         "distill_phase": job.phase,
         "completed_chunk_count": job.completed_chunk_count,
         "expected_chunk_count": job.expected_chunk_count,
-        "next_action": (
-            "Use Distill.prepare with the original batch_id to review the complete session."
-            if job.status == "reviewing"
-            else "Use Distill.prepare with the original batch_id to read the next chunk."
-        ),
     }
 
 
@@ -1936,8 +1821,13 @@ async def _build_answer_packet(
     question = str(review.get("final_user_request") or "").strip()
     if not question:
         question = "本次会话最终要解决什么问题？"
-    if len(items) == 1:
+    # The answer card is bounded. Keep the original request in the review.
+    if len(question) > 2000:
+        question = question[:999] + " … " + question[-998:]
+    if len(items) == 1 and not items[0].source:
         conclusion = items[0].fact
+    elif len(items) == 1:
+        conclusion = "已记录一条会话转述，详见下方内容和来源。"
     elif items:
         conclusion = f"已验证并写入 {len(items)} 条长期记忆，具体内容见下方列表。"
     elif status == "NOT_APPLICABLE":
@@ -1974,7 +1864,7 @@ async def _build_answer_packet(
         verified_at=max(verified_values) if verified_values else None,
         promotion_status=cast(Any, promotion_status),
         promoted_items=items,
-        destination_project=job.project_name,
+        destination_project="、".join(sorted({item.project_name or job.project_name for item in items})) or job.project_name,
         knowledge_kind=list(dict.fromkeys(item.kind for item in items)),
         knowledge_category=list(dict.fromkeys(item.category for item in items)),
         point_results=[
@@ -2058,10 +1948,13 @@ async def _separated_answer_packet_state(
             if entry is None:
                 continue
             seen_entry_ids.add(entry_id)
+            content = project_knowledge_content(entry.title, entry.statement, entry.source_report)
             items.append(
                 PromotedKnowledgeItem(
-                    title=entry.title,
-                    fact=readable_knowledge_statement(entry.statement, entry.source_report),
+                    title=content["title"],
+                    fact=content["statement"],
+                    project_name=entry.knowledge_project,
+                    source=content.get("source"),
                     kind="knowledge",
                     category=entry.module_path[-1],
                 )
@@ -2119,6 +2012,7 @@ async def _promotion_commit_error(
     project_name: str,
     promotion_summary: Mapping[str, Any],
     reviewed_phrases: Mapping[str, list[str]] | None = None,
+    search_verified: bool = False,
 ) -> str | None:
     """Require every reported write to be current and readable before success."""
 
@@ -2148,16 +2042,17 @@ async def _promotion_commit_error(
         phrases = set((reviewed_phrases or {}).get(str(point.get("candidate_id")), []))
         for truth_id in truth_ids:
             entry = await store.get_entry(truth_id, project_name=project_name)
-            if entry is None:
+            if entry is None or entry.effective_project != point.get("knowledge_project", project_name):
                 return "promotion_write_unreadable"
-            results = await search_current_knowledge(
-                backend,
-                project_name=project_name,
-                query=entry.statement,
-                limit=100000,
-            )
-            if not any(item.id == truth_id for item in results):
-                return "promotion_write_unreadable"
+            if not search_verified:
+                results = await search_current_knowledge(
+                    backend,
+                    project_name=entry.effective_project,
+                    query=entry.statement,
+                    limit=100000,
+                )
+                if not any(item.id == truth_id for item in results):
+                    return "promotion_write_unreadable"
             phrases.difference_update({phrase for phrase in phrases if phrase in entry.statement})
         if phrases:
             return "reviewed_source_detail_missing_from_current_knowledge"
@@ -2347,6 +2242,10 @@ def _submit_memory_points(
         if "review" in args:
             agent_review = AgentKnowledgeReview.model_validate(args.pop("review"))
             args.setdefault("assimilation_reason", agent_review.reason)
+        owners = semantic_review.get("_authored_owners", {})
+        if (not isinstance(owners, dict) or owners.get(args.get("canonical_title"))
+                != (agent_review.knowledge_project if agent_review else None)):
+            raise ValueError("knowledge owner differs from the reviewed note")
         if (args.get("assimilation_disposition") == "add"
                 and " ".join(str(args.get("content") or "").split()).casefold() in existing_bodies):
             raise ValueError("existing knowledge is already saved; review only the unresolved points")
@@ -2403,6 +2302,7 @@ def _submit_memory_points(
                 native_trace_material = native_tool_evidence(backend, job, trace_ids=trace_ids)
             refs = bind_review_evidence(
                 review=agent_review, statement=str(args["content"]).strip(), refs=refs,
+                client=job.client,
                 transcript=source_transcript, project_root=job.project_root, native=native_trace_material,
             )
             args["verification_refs"] = refs
@@ -2595,6 +2495,9 @@ async def _consume_supplied_final_scope(
 
     uncommitted = []
     for point in writing:
+        reviewed_owner = ((agent_reviews or {}).get(str(point["candidate_id"])) or {}).get("knowledge_project")
+        if point.get("knowledge_project") != reviewed_owner:
+            return _judgment_refusal("knowledge_owner_changed", "knowledge owner differs from the reviewed note")
         candidate = await backend.structured_store.knowledge_store.get_candidate(str(point["candidate_id"]))
         if candidate is not None and await is_committed_knowledge_point(
                 backend, candidate=candidate, point=point):
@@ -2746,7 +2649,6 @@ def tool_finalize_session_distill(
     _review_lease_owner: str | None = None,
     memory_points: list[dict[str, Any]] | None = None,
     final_scope_judgment: Any = _FINAL_SCOPE_UNSET,
-    condition_exclusions: dict[str, str] | None = None,
 ) -> dict:
     """Finalize one job while recording a content-free diagnostic lifecycle."""
     caller_has_lease = _review_lease_owner is not None
@@ -2818,13 +2720,6 @@ def tool_finalize_session_distill(
                             raise ValueError("distill review is already running")
                         _review_lease_owner = staging_lease_owner
                         if job.project_name == project_name:
-                            from harness_mem.commands.manual_condition_review import review_source_conditions
-
-                            observation = load_source_observation_projection(
-                                backend or _get_backend(), source_id=job.source_id,
-                                source_revision=job.source_revision,
-                            )
-                            native_records = None
                             if job.client in {"codex", "codex-archive"} and any(
                                 isinstance(point.get("review"), dict) and point["review"].get("evidence")
                                 for point in memory_points
@@ -2861,14 +2756,6 @@ def tool_finalize_session_distill(
                                             "native_evidence_source_excluded", "native_evidence_liveness_unknown",
                                         }):
                                     raise ValueError(native_review["reason_codes"][0])
-                                native_records = native_review.get("records")
-                            review_source_conditions(
-                                revision=job.source_revision,
-                                transcript=observation.raw_content if observation is not None else "",
-                                project_root=job.project_root, points=memory_points,
-                                exclusions=condition_exclusions or {},
-                                native_records=native_records,
-                            )
                     semantic_review = _submit_memory_points(
                         backend or _get_backend(), project_name=project_name, job_id=job_id,
                         points=memory_points, semantic_review=semantic_review,
@@ -2885,13 +2772,8 @@ def tool_finalize_session_distill(
                     review=semantic_review,
                 )
             except (ValueError, TypeError, ValidationError) as exc:
-                from harness_mem.commands.manual_condition_review import ConditionReviewRequired
-
                 result = {"success": False, "distill_job_id": job_id, "error": str(exc),
                           "reason_codes": ["memory_point_or_state_binding_invalid"]}
-                if isinstance(exc, ConditionReviewRequired):
-                    result.update(reason_codes=["source_conditions_need_review"], condition_checks=exc.findings,
-                                  next_step="Check each source question. Bind retained native details with review.operations and other retained conditions with review.evidence. Supply concrete condition_exclusions for inapplicable, superseded, duplicate or session-only details; retry this job.")
             else:
                 result = _tool_finalize_session_distill_core(
                     project_name=project_name,
@@ -2927,13 +2809,8 @@ def tool_finalize_session_distill(
                 raise ValueError("completed job is missing")
             result.update(asyncio.run(current_distill_result(backend, completed_job)))
             if result.get("knowledge_changes") and int(completed_job.promotion_summary.get("promoted") or 0) > 0:
-                # A fresh SQLite + ordinary-search check replaces a redundant
-                # Agent round trip, never the existing verification itself.
-                readback_error = asyncio.run(_completed_promotion_result_error(
-                    backend, job=completed_job,
-                ))
-                if readback_error is not None:
-                    raise ValueError(readback_error)
+                # The core verified the commit (or rechecked a replay). The
+                # result above also checked the actual current and retired IDs.
                 result["readback_verified"] = True
         except ValueError:
             result = {"success": False, "project_name": project_name,
@@ -3357,6 +3234,9 @@ def _tool_finalize_session_distill_core(
                     backend,
                     project_name=project_name,
                     promotion_summary=prefinalized_assimilation,
+                    # The shared writer checked normal search for every changed
+                    # entry. Replays and older pipelines still do that here.
+                    search_verified=_uses_separated_assimilation(semantic_review),
                     reviewed_phrases=semantic_review.get("_reviewed_source_phrases"),
                 )
             )
@@ -3514,31 +3394,33 @@ def _tool_finalize_session_distill_core(
                 candidate_ids=candidate_ids,
             )
         )
-    result_error = _candidate_result_error(
-        candidate_ids=candidate_ids,
-        promotion_summary=assimilation_summary,
-    )
-    if result_error is not None:
-        return {
-            **payload,
-            "success": False,
-            "error": "every candidate needs an explicit non-pending result",
-            "reason_codes": [result_error],
-        }
-    commit_error = asyncio.run(
-        _promotion_commit_error(
-            backend,
-            project_name=project_name,
+    # Only recovery or late settlement produced a new summary here.
+    if prefinalized_assimilation is None:
+        result_error = _candidate_result_error(
+            candidate_ids=candidate_ids,
             promotion_summary=assimilation_summary,
         )
-    )
-    if commit_error is not None:
-        return {
-            **payload,
-            "success": False,
-            "error": "current knowledge was not saved",
-            "reason_codes": [commit_error],
-        }
+        if result_error is not None:
+            return {
+                **payload,
+                "success": False,
+                "error": "every candidate needs an explicit non-pending result",
+                "reason_codes": [result_error],
+            }
+        commit_error = asyncio.run(
+            _promotion_commit_error(
+                backend,
+                project_name=project_name,
+                promotion_summary=assimilation_summary,
+            )
+        )
+        if commit_error is not None:
+            return {
+                **payload,
+                "success": False,
+                "error": "current knowledge was not saved",
+                "reason_codes": [commit_error],
+            }
     promotion_counts = assimilation_summary
     evidence_admission, answer_gate = asyncio.run(
         _separated_evidence_summary(

@@ -346,6 +346,18 @@ class CanonicalStoreRuntime:
             for row in self.list_rows(collection, project_name=project_name)
         ]
 
+    def list_owned_knowledge(self, owner: str) -> list[dict[str, Any]]:
+        """Select logical owners without changing the physical project index."""
+        with self._lock:
+            if not _table_exists(self._conn, "knowledge_entries"):
+                return []
+            rows = self._conn.execute("""
+                SELECT payload_json FROM knowledge_entries
+                WHERE project_id = ? AND json_extract(payload_json, '$.knowledge_project') IS NULL
+                   OR json_extract(payload_json, '$.knowledge_project') = ?
+            """, (owner, owner)).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
     def count(
         self,
         collection: str,

@@ -20,7 +20,8 @@ def agent_backend(data_dir: str | Path | None = None) -> Iterator[LocalMemoryBac
     backend = LocalMemoryBackend(directory)
     binding = active_backend.set(backend)
     try:
-        asyncio.run(backend.init())
+        # Distill reads frozen sources directly. Defer heavy raw-text indexes.
+        asyncio.run(backend.init(backfill_verbatim_index=False))
         yield backend
     finally:
         active_backend.reset(binding)

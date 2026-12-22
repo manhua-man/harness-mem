@@ -6,12 +6,16 @@ records are a separate, on-demand aid; they are never user/assistant exchanges.
 
 from __future__ import annotations
 
+from collections import defaultdict
 from hashlib import sha256
+from io import BytesIO
 import json
 from pathlib import Path
 import sqlite3
 from typing import Any
 
+from harness_mem.adapters import source_metadata
+from harness_mem.adapters.codex_rollout import decode_rollout_bytes
 from harness_mem.adapters.source_inspection import normalized_root, ownership_for, structured_roots
 from harness_mem.capture_policy import decide_capture, redact_private_text, source_capture_policy
 from harness_mem.core.schemas.session_distill import SessionDistillJob
@@ -53,7 +57,30 @@ def _text(value: Any) -> str:
     return ""
 
 
-def _tool_records(records: list[tuple[int, dict[str, Any]]], *, private_tags: bool) -> list[dict[str, Any]]:
+def paired_tool_records(records: list[dict[str, Any]]) -> dict[str, tuple[dict, dict]]:
+    """Use the same unambiguous, ordered records for discovery and admission."""
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for row in records:
+        groups[row["call_id"]].append(row)
+    pairs = {}
+    for call_id, rows in groups.items():
+        if len(rows) != 2:
+            continue
+        call, result = rows
+        if call["type"] not in _CALLS or result["type"] != call["type"] + "_output":
+            continue
+        if "native_item_type" in call or "native_item_type" in result:
+            if (call.get("native_item_type") != "CommandExecution"
+                    or result.get("native_item_type") != "CommandExecution"
+                    or call["native_line"] != result["native_line"]):
+                continue
+        elif call["native_line"] >= result["native_line"]:
+            continue
+        pairs[call_id] = (call, result)
+    return pairs
+
+
+def _response_records(records: list[tuple[int, dict[str, Any]]], *, private_tags: bool) -> list[dict[str, Any]]:
     output = []
     names: dict[str, str] = {}
     for line, record in records:
@@ -86,11 +113,88 @@ def _tool_records(records: list[tuple[int, dict[str, Any]]], *, private_tags: bo
     return output
 
 
+def _command_execution(line: int, record: dict, session_id: str, private_tags: bool) -> tuple[dict, dict] | None:
+    """A desktop completion has both sides on one real JSONL line."""
+    payload = record.get("payload")
+    if (record.get("type") != "event_msg" or not isinstance(payload, dict)
+            or payload.get("type") != "item_completed" or payload.get("thread_id", session_id) != session_id):
+        return None
+    item = payload.get("item")
+    if (not isinstance(item, dict) or item.get("type") != "CommandExecution"
+            or any(row.get("role") not in (None, "tool") for row in (record, payload, item))
+            or item.get("status") not in ("completed", "failed")):
+        return None
+    call_id, command = item.get("id"), item.get("command")
+    body, exit_code = item.get("aggregated_output"), item.get("exit_code")
+    if isinstance(command, list) and all(isinstance(arg, str) for arg in command):
+        command = " ".join(command)
+    if (not isinstance(call_id, str) or not call_id.strip() or len(call_id) > 180
+            or not isinstance(command, str) or not command.strip()
+            or not isinstance(body, str) or not body.strip()
+            or exit_code is not None and type(exit_code) is not int):
+        return None
+    if private_tags:
+        command, _ = redact_private_text(command)
+        body, _ = redact_private_text(body)
+    common = {
+        "native_line": line, "native_item_type": "CommandExecution", "call_id": call_id,
+        "name": "CommandExecution", "status": item["status"], "exit_code": exit_code,
+        **({"timestamp": record["timestamp"]} if isinstance(record.get("timestamp"), str) else {}),
+    }
+    return ({**common, "type": "function_call", "text": command},
+            {**common, "type": "function_call_output", "text": body})
+
+
+def _tool_records(records: list[tuple[int, dict[str, Any]]], *, private_tags: bool) -> list[dict[str, Any]]:
+    # The caller has already checked all remaining headers against the job.
+    responses = _response_records(records, private_tags=private_tags)
+    session_id = next((row["payload"]["id"] for _, row in records if row.get("type") == "session_meta"), None)
+    if not session_id:
+        return responses
+    pairs = paired_tool_records(responses)
+    by_line = {row["native_line"]: row for row in responses}
+    wrappers: dict[str, str] = {}
+    events: dict[str, tuple[dict, dict]] = {}
+    output = []
+    for line, record in records:
+        if line in by_line:
+            row = by_line[line]
+            output.append(row)
+            key = row["call_id"]
+            if key in pairs and row.get("name") in ("exec", "exec_command", "shell", "shell_command"):
+                if row["type"] in _CALLS:
+                    wrappers[key] = pairs[key][1]["text"]
+                else:
+                    wrappers.pop(key, None)
+            continue
+        event = _command_execution(line, record, session_id, private_tags)
+        if not event:
+            continue
+        call, result = event
+        key = call["call_id"]
+        if key in pairs:
+            continue
+        # Some hosts also return the command output inside an enclosing
+        # tool response. Keep an event if that response omitted or cut it.
+        body = result["text"]
+        if wrappers and any(body == text or text.endswith("\n" + body) or "\n" + body + "\n" in text
+                            or json.dumps(body, ensure_ascii=False) in text for text in wrappers.values()):
+            continue
+        if key in events:
+            old_call, old_result = events[key]
+            if (call["text"] == old_call["text"] and body == old_result["text"]
+                    and call["status"] == old_call["status"] and call["exit_code"] == old_call["exit_code"]):
+                continue
+        events[key] = event
+        output.extend(event)
+    return output
+
+
 def native_tool_evidence(
     backend: Any, job: SessionDistillJob, request: dict[str, Any] | None = None,
     *, trace_ids: set[str] | None = None, include_records: bool = False,
 ) -> dict[str, Any]:
-    """Return a usable read call or one page; every call reopens the exact source."""
+    """Verify a native source and optionally return paired evidence or one page."""
     try:
         if job.client not in {"codex", "codex-archive"}:
             return {"status": "not_applicable", "reason_codes": ["native_tool_reader_codex_only"]}
@@ -137,13 +241,28 @@ def native_tool_evidence(
         raw = path.read_bytes()
         if sha256(raw).hexdigest() != digest:
             raise ValueError("native_evidence_source_changed")
-        records = [(index, json.loads(line)) for index, line in enumerate(raw.decode("utf-8-sig").split("\n"), 1) if line.strip()]
+        # Decode one line at a time. Desktop rollouts can contain hundreds of
+        # MiB of non-ASCII output and embedded media.
+        with BytesIO(decode_rollout_bytes(path, raw)) as stream:
+            del raw
+            records = [(index, json.loads(line.decode("utf-8-sig" if index == 1 else "utf-8")))
+                       for index, line in enumerate(stream, 1) if line.strip()]
         if any(not isinstance(record, dict) for _, record in records):
             raise ValueError("native_evidence_invalid_source")
+        native_rows = [record for _, record in records]
+        try:
+            start = source_metadata.codex_history_start(native_rows)
+        except ValueError as exc:
+            raise ValueError("native_evidence_session_mismatch") from exc
+        actual_roots = structured_roots(native_rows, "codex")
+        del native_rows
+        if start:
+            # Keep absolute line numbers in evidence references. A child can
+            # inherit parent tool calls, including repeated call IDs.
+            records = [records[0], *records[start:]]
         headers = [record.get("payload") for _, record in records if record.get("type") == "session_meta"]
         if not headers or any(not isinstance(header, dict) or header.get("id") != job.session_id for header in headers):
             raise ValueError("native_evidence_session_mismatch")
-        actual_roots = structured_roots([record for _, record in records], "codex")
         if (not job.project_root or ownership_for(actual_roots, Path(job.project_root)) != "project"
                 or {normalized_root(value) for value in actual_roots} != {normalized_root(value) for value in roots}):
             raise ValueError("native_evidence_project_unproved")
@@ -176,32 +295,17 @@ def native_tool_evidence(
         if include_records or trace_ids is not None:
             return {**common, "records": [item for item in material
                                           if trace_ids is None or item["call_id"] in trace_ids]}
-        view = (request or {}).get("view", "records")
-        if view not in {"records", "questions"}:
-            raise ValueError("native_evidence_invalid_view")
         if request is None:
-            read_request = {**binding, "offset": 0, "page_chars": 16000}
-            arguments = {"job_id": job.id, "native_evidence": read_request}
-            return {
-                **common,
-                "read": {"method": "read", "arguments": arguments},
-                "review_questions": {"method": "read", "arguments": {
-                    **arguments, "native_evidence": {**read_request, "view": "questions"},
-                }},
-            }
-        if view == "questions":
-            from harness_mem.commands.native_review_questions import native_review_questions
-
-            rows = native_review_questions(material, job.source_revision)
-        else:
-            rows = iter(material)
-        selected = [row for row in rows if query.casefold() in json.dumps(row, ensure_ascii=False).casefold()]
+            return common
+        if request.get("view", "records") != "records":
+            raise ValueError("native_evidence_invalid_view")
+        selected = [row for row in material if query.casefold() in json.dumps(row, ensure_ascii=False).casefold()]
         text = "\n".join(json.dumps(record, ensure_ascii=False) for record in selected)
         offset, page_chars = request.get("offset", 0), request.get("page_chars", 16000)
         if type(offset) is not int or type(page_chars) is not int or not 0 <= offset <= len(text) or not 1 <= page_chars <= 200000:
             raise ValueError("native_evidence_invalid_page_range")
         end = min(len(text), offset + page_chars)
-        return {**common, "status": "read", "view": view, "query": query or None, "matching_records": len(selected),
+        return {**common, "status": "read", "view": "records", "query": query or None, "matching_records": len(selected),
                 "offset": offset, "end": end, "total_chars": len(text), "content": text[offset:end],
                 "content_sha256": sha256(text.encode("utf-8")).hexdigest(),
                 "next_offset": end if end < len(text) else None,

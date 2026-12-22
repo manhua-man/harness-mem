@@ -115,7 +115,7 @@ def _rewrite_job(backend, job_id, **changes):
 def test_manual_selection_pauses_without_progress_then_continues(public_history):
     backend, root, write, handlers, _calls = public_history
     with pytest.raises(ValueError, match="session selection"):
-        Distill(backend.data_dir).prepare()
+        Distill(backend.data_dir).open()
     correction = handlers.tool_prepare_session_distill(target_knowledge=[{"title": "Old rule", "statement": "Keep the old rule."}])
     assert correction["success"] is False
     assert "未改动" in correction["error"]

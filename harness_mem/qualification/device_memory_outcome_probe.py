@@ -118,6 +118,7 @@ def run_device_memory_variant(*, native_containers: bool) -> dict:
     with TemporaryDirectory(prefix="hm-device-memory-") as temporary, ExitStack() as stack:
         root = Path(temporary)
         fixture = _preference_fixture(root, native_containers=native_containers)
+        former = root / "former-workspace"
         originals = {path: path.read_bytes() for path in (root / "native").rglob("*") if path.is_file()}
         backend = LocalMemoryBackend(root / "data")
         asyncio.run(backend.init())
@@ -175,7 +176,8 @@ def run_device_memory_variant(*, native_containers: bool) -> dict:
             assert packet["session_id"] == session_id, packet
             job = backend.transcript_store.get_distill_job(packet["distill_job_id"])
             assert job is not None and job.client == client and job.manual_only and job.retain_source
-            assert job.project_name == "global" and normalized_root(job.project_root) == normalized_root(source["project_root"]), job
+            assert packet["project_name"] == job.project_name == former.name, job
+            assert normalized_root(job.project_root) == normalized_root(source["project_root"]) == normalized_root(former), job
             assert not Path(job.project_root).exists(), job
             assert len(list(backend.transcript_store.list_distill_jobs())) == index + 1
             assert set(full_reads) == {(client, session_id)}, full_reads
@@ -249,20 +251,26 @@ def run_device_memory_variant(*, native_containers: bool) -> dict:
         current = _call(tool_handlers.tool_search_memory, {"query": ""})
         assert len(current["memories"]) == len(HOSTS) and current.get("project_name") is None, current
         assert {row["statement"] for row in current["memories"]} == set(PREFERENCES.values()), current
-        assert all(set(row) == {"module", "title", "statement", "project_name"} and row["project_name"] == "global"
+        expected_source = {"kind": "user_statement", "speaker": "user"}
+        assert all(set(row) == {"module", "title", "statement", "project_name", "source"}
+                   and row["project_name"] == former.name and row["source"] == expected_source
                    for row in current["memories"]), current
         for client, result in host_results.items():
             found = _call(tool_handlers.tool_search_memory, {"query": f"{client} collaboration preference"})
-            result["retrieved_after_reopen"] = any(row["statement"] == PREFERENCES[client] for row in found["memories"])
+            result["retrieved_after_reopen"] = any(
+                row["statement"] == PREFERENCES[client] and row["project_name"] == former.name
+                and row["source"] == expected_source for row in found["memories"]
+            )
         checks = {
             "default_device_inventory": all(row["scope"] == "all" for row in selected),
-            "historical_directories_absent": not (root / "former-workspace").exists(),
+            "historical_directories_absent": not former.exists(),
             "inventory_read_only": all(not row["imported"] and not row["revision_verified"] for row in selected),
             "one_session_at_a_time": order == [(row["client"], row["session_id"]) for row in selected],
             "fixed_batch_completed": complete["status"] == "completed",
             "seven_host_complete_flow": all(all(result.values()) for result in host_results.values()),
             "sqlite_durable_after_reopen": canonical_store_path(backend.data_dir).is_file()
-                and len(entries) == len(HOSTS) and {row["statement"] for row in entries} == set(PREFERENCES.values()),
+                and len(entries) == len(HOSTS) and {row["statement"] for row in entries} == set(PREFERENCES.values())
+                and all(row["project_name"] == former.name for row in entries),
             "default_global_retrieval": current.get("project_name") is None and len(current["memories"]) == len(HOSTS),
             "notes_durable_after_reopen": all(hashlib.sha256(path.read_bytes()).hexdigest() == digest for path, digest in notes),
             "native_sources_retained": all(path.read_bytes() == content for path, content in originals.items()),

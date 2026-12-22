@@ -189,6 +189,7 @@ def test_mcp_autopilot_tick_executes_search_on_tool_failure(backend) -> None:
     assert full["detail"] == "full"
     assert full["memories"] == [{
         "title": entry.title, "statement": entry.statement, "project_name": "demo",
+        "source": {"kind": "repository"},
     }]
     signals = asyncio.run(backend.structured_store.query_retrieval_signals("demo", signal_type="search_hit"))
     assert [signal.target_id for signal in signals] == [entry.id]

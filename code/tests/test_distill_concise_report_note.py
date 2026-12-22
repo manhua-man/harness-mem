@@ -33,9 +33,13 @@ def test_report_note_keeps_attribution_date_conditions_and_current_storage(tmp_p
         text = raw.decode("utf-8")
         assert sha256(raw).hexdigest() == result["note"]["sha256"]
         assert PERIOD in text and CONDITION in text and VALIDATION in text
+        assert len(entries) == 2
+        assert text.count(f"〔1〕{PERIOD} · 助手记述") == 1
+        assert "以下来源仅支持当时的记述，不能据此认定当前事实或用户授权。" in text
         for entry in entries:
             assert entry.statement == entry.source_report.render_statement()
-            assert entry.source_report.readable_statement() in text
+            assert f"**{entry.title}**〔1〕　{entry.source_report.text}" in text
+            assert entry.source_report.readable_statement() not in text
             assert entry.statement not in text
     finally:
         asyncio.run(backend.close())

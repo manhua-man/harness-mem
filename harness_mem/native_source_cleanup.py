@@ -173,7 +173,10 @@ def plan_native_source_cleanup(
             reason_codes=("native_source_liveness_unknown",),
         )
     task_state_db_path = _codex_task_state_db_path(source, roots)
-    task_state = _probe_codex_task_activity(task_state_db_path, source.session_id)
+    task_state = _probe_codex_task_activity(
+        task_state_db_path, source.session_id,
+        cleanup_path=source_path if source.client in {"codex", "codex-archive"} else None,
+    )
     if task_state == "active":
         return NativeCleanupPlan(
             source_id=source.id,
@@ -422,7 +425,10 @@ def apply_native_source_cleanup(plan: NativeCleanupPlan) -> dict:
             reason_codes=("native_source_liveness_unknown",),
         )
     session_id = str(plan.activity_session_id or "")
-    task_state = _probe_codex_task_activity(plan.task_state_db_path, session_id)
+    task_state = _probe_codex_task_activity(
+        plan.task_state_db_path, session_id,
+        cleanup_path=plan.verification_path if plan.client in {"codex", "codex-archive"} else None,
+    )
     if task_state == "active":
         return _result(
             plan,
@@ -664,12 +670,32 @@ def _codex_task_state_db_path(
     codex_home = Path.home() / ".codex"
     if any(root.parent == codex_home for root in roots):
         return codex_home / "state_5.sqlite"
+    # A custom CODEX_HOME may also have its own native thread database.
+    configured_home = os.environ.get("CODEX_HOME")
+    if configured_home:
+        custom = Path(configured_home).expanduser().absolute()
+        if any(root.parent == custom for root in roots) and (custom / "state_5.sqlite").is_file():
+            return custom / "state_5.sqlite"
     return None
+
+
+def _codex_archive_path_matches(path: Path, indexed: object) -> bool:
+    """Desktop may keep the JSONL locator after compressing the file in place."""
+    if not isinstance(indexed, str) or not indexed:
+        return False
+    if os.name == "nt":
+        indexed = indexed.replace("/", "\\").removeprefix("\\\\?\\")
+    locator = Path(indexed)
+    if not locator.is_absolute():
+        return False
+    return locator == path or (path.suffix.lower() == ".zst" and locator == path.with_suffix(""))
 
 
 def _probe_codex_task_activity(
     state_db_path: Path | None,
     session_id: str,
+    *,
+    cleanup_path: Path | None = None,
 ) -> Literal["active", "inactive", "unknown"]:
     """Read the durable Codex task state as a second liveness signal.
 
@@ -678,26 +704,41 @@ def _probe_codex_task_activity(
     after the writer-lock probe already reported inactive.
     """
 
+    archive = cleanup_path if cleanup_path is not None and cleanup_path.parent.name == "archived_sessions" else None
+    if archive is not None:
+        counterpart = archive.with_suffix("") if archive.suffix.lower() == ".zst" else archive.with_suffix(".jsonl.zst")
+        if os.path.lexists(counterpart):
+            return "unknown"
     if state_db_path is None:
         return "inactive"
     if state_db_path == Path() or not session_id or not state_db_path.is_file():
         return "unknown"
     try:
-        uri = f"file:{state_db_path.as_posix()}?mode=ro"
+        uri = state_db_path.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.2)) as connection:
-            row = connection.execute(
-                "SELECT archived FROM threads WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            fields = ["archived"]
+            if archive is not None:
+                columns = {r["name"] for r in connection.execute("PRAGMA table_info(threads)")}
+                fields.extend(key for key in ("is_pinned", "rollout_path") if key in columns)
+            row = connection.execute(f"SELECT {', '.join(fields)} FROM threads WHERE id = ?", (session_id,)).fetchone()
             if row is None:
                 return "unknown"
-            edge = connection.execute(
-                "SELECT status FROM thread_spawn_edges WHERE child_thread_id = ?",
-                (session_id,),
-            ).fetchone()
+            if archive is not None:
+                if row["archived"] != 1:
+                    return "active"
+                if "is_pinned" in row.keys() and row["is_pinned"] != 0:
+                    return "active"
+                if "rollout_path" in row.keys() and not _codex_archive_path_matches(archive, row["rollout_path"]):
+                    return "unknown"
+            # A pending child protects its parent from removal as well.
+            query = "SELECT 1 FROM thread_spawn_edges WHERE lower(status) = 'open' AND "
+            query += "(child_thread_id = ?1 OR parent_thread_id = ?1)" if archive else "child_thread_id = ?1"
+            edge = connection.execute(query, (session_id,)).fetchone()
     except (OSError, sqlite3.Error):
         return "unknown"
-    if edge is not None and str(edge[0]).lower() == "open":
+    if edge is not None:
         return "active"
     return "inactive"
 
@@ -1124,9 +1165,11 @@ def _validate_source_shape(
         if path.suffix.lower() != ".jsonl" or path.stem != source.session_id:
             return "native_source_shape_mismatch"
     elif source.client in {"codex", "codex-archive"}:
-        if path.suffix.lower() != ".jsonl" or not path.name.startswith("rollout-"):
+        from harness_mem.adapters.codex_rollout import is_rollout_path, rollout_stem
+
+        if not is_rollout_path(path):
             return "native_source_shape_mismatch"
-        if source.session_id not in path.stem:
+        if not source.session_id or source.session_id not in rollout_stem(path):
             return "native_source_session_mismatch"
     elif source.client == "cursor":
         if (

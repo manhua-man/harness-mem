@@ -52,8 +52,8 @@ class SourceReport(BaseModel):
 
     The source identity is private revalidation metadata. ``period`` is a native
     source-session timestamp, not the exact time of each cited utterance.
-    The readable statement
-    retains speaker, period and source scope even in ordinary compact retrieval.
+    Structured reads keep speaker, period and scope next to the body.
+    Text-only exports preserve attribution in the rendered prose.
     A missing native date is explicitly unknown, not the capture time.
     ``topic_title`` is an optional content title. Absent, the row keeps the
     legacy speaker/period title. It is not derived from a hash.
@@ -856,6 +856,52 @@ def readable_knowledge_statement(
     return report.readable_statement()
 
 
+def project_knowledge_content(
+    title: str,
+    statement: str,
+    source_report: SourceReport | Mapping[str, Any] | None,
+    *,
+    source_kinds: Sequence[str] = (),
+    source_details: bool = False,
+    knowledge_id: str | None = None,
+) -> dict[str, Any]:
+    """Separate the account from its labels only for an exact, typed binding.
+
+    Keep authored titles and all conditions intact. The short scope means
+    evidence for the speaker's account alone, never proof of present fact or
+    permission. Only an explicit detail read includes the private locator.
+    """
+    content: dict[str, Any] = {"title": title, "statement": statement}
+    if source_report is not None:
+        try:
+            report = SourceReport.model_validate(source_report)
+        except (TypeError, ValueError):
+            return content
+        if title != report.render_title() or statement != report.render_statement():
+            return content
+        source: dict[str, Any] = {
+            "kind": "source_report", "speaker": report.speaker,
+            "period": report.period, "scope": "account_only",
+        }
+        if source_details:
+            source.update(session_id=report.session_id, source_id=report.source_id,
+                          source_revision=report.source_revision, exchange_indexes=list(report.exchange_indexes))
+        content.update(title=report.topic_title or "Session report", statement=report.text, source=source)
+    elif source_kinds:
+        kinds = sorted(set(source_kinds))
+        if kinds == ["user_statement"]:
+            content["source"] = {"kind": "user_statement", "speaker": "user"}
+            if source_details and knowledge_id:
+                # Resolve all bound quotes via KnowledgeStore.list_sources without
+                # copying source files, private database paths or raw quotations.
+                content["source"]["knowledge_id"] = knowledge_id
+        elif kinds == ["repository"] and source_details:
+            content["source"] = {"kind": "repository"}
+        elif len(kinds) > 1:
+            content["source"] = {"kind": "mixed", "kinds": kinds}
+    return content
+
+
 __all__ = [
     "ReportOmission",
     "ReportOutputProposal",
@@ -866,6 +912,7 @@ __all__ = [
     "account_write_allowed",
     "bind_report_preservation_inventories",
     "bind_report_split",
+    "project_knowledge_content",
     "report_output_scope_text",
     "readable_knowledge_statement",
     "report_revision_allowed",

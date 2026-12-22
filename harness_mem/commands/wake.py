@@ -181,10 +181,9 @@ async def build_wake_injection(
             ])
         for memory in project_candidates(page, index):
             lines.extend(["", f"## {memory['title']} ({memory['project_name']})"])
-            if "source_speaker" in memory:
-                lines.append(
-                    f"Source report: {memory['source_speaker']}, {memory['source_period']}"
-                )
+            source = memory.get("source", {})
+            if source.get("kind") == "source_report":
+                lines.append(f"Session account only ({source['speaker']}, {source['period']})")
             if "preview" in memory:
                 lines.append("Incomplete preview: " + memory["preview"])
             lines.append("read_cursor: " + memory["read_cursor"])

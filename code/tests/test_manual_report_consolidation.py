@@ -183,7 +183,8 @@ def test_manual_consolidation_requires_every_original_then_commits_and_reopens(t
     try:
         monkeypatch.setattr(tool_handlers, "_backend_provider", lambda: fresh)
         recalled = handlers.tool_search_memory(query=title, scope="project", project_name="demo")
-        assert any(row["statement"] == written.readable_statement() for row in recalled["memories"]), recalled
+        assert any(row["statement"] == written.text and row["source"]["speaker"] == written.speaker
+                   and row["source"]["scope"] == "account_only" for row in recalled["memories"]), recalled
         assert asyncio.run(fresh.structured_store.knowledge_store.list_entries("demo"))[0].to_dict() == expected
     finally:
         asyncio.run(fresh.close())

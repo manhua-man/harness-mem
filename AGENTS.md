@@ -5,12 +5,12 @@ harness-mem 给宿主 Agent 提供两项本地能力。项目版本与构建依�
 | 用户意图 | 宿主入口 | Python 入口 |
 | --- | --- | --- |
 | 整理完结对话、继续中断的阅读 | [Distill Skill](.agents/skills/distill/SKILL.md) | [Distill](harness_mem/distill.py) |
-| 找回当前知识、回答问题 | [Search Skill](.agents/skills/search/SKILL.md) | [search](harness_mem/search/__init__.py) |
+| 找回当前知识、回答问题 | [Search Skill](.agents/skills/search/SKILL.md) | [search](harness_mem/search/__init__.py)、[read_project 和 list_projects](harness_mem/search/project.py) |
 
 ## 运行时归属
 
-- [会话适配](harness_mem/adapters) 负责读取宿主来源。[手工批次](harness_mem/commands/manual_distill.py) 冻结来源版本，绑定任务和已处理的进度。当前 Agent 给出判断，[证据核验](harness_mem/commands/evidence_admission.py) 和 [知识吸收](harness_mem/commands/separated_assimilation.py) 负责保存前的检查。
-- [当前知识检索](harness_mem/read_knowledge.py) 读取 SQLite 当前知识、排序并归并重复结果。[本地操作绑定](harness_mem/agent_runtime.py) 管理每次调用的数据库与关闭时机。生产默认数据根由 [LocalMemoryBackend](harness_mem/storage/local_memory_backend.py) 决定；验收时指定隔离目录。
+- [会话适配](harness_mem/adapters) 读取宿主来源。[手工批次](harness_mem/commands/manual_distill.py) 绑定来源版本和阅读进度。Agent 通过 [手工保存](harness_mem/commands/manual_notes.py) 一次提交最终知识、笔记和待办。运行时核对引文和版本，通过[知识存储](harness_mem/storage/knowledge_store.py)提交并回读。
+- 普通 Search 和项目通读只读访问 SQLite 当前知识。[检索排序](harness_mem/read_knowledge.py) 负责匹配与去重。[本地操作绑定](harness_mem/agent_runtime.py) 管理手工整理的存储生命周期。默认数据目录由 [LocalMemoryBackend](harness_mem/storage/local_memory_backend.py) 所在模块解析，验收时指定隔离目录。
 - [原生扩展](code/crates/harness_mem_core_rs) 由 Maturin 构建。后台执行、历史维护和宿主 Hook 另有内部代码。上述两份 Skill 直接使用本地运行时。
 
 ## 开发和部署

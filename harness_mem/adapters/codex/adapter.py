@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from harness_mem.adapters.codex_rollout import decode_rollout_bytes, rollout_files, rollout_stem
 from harness_mem.adapters.parser import (
     parse_codex_archive_jsonl_session,
     render_codex_conversation,
@@ -17,7 +17,7 @@ from harness_mem.adapters.parser import (
 from harness_mem.adapters.protocol import Issue, SessionRecord
 from harness_mem.adapters.scan_scheduler import sync_sessions_fairly
 from harness_mem.adapters.snapshot import TranscriptSyncResult, persist_session_snapshot
-from harness_mem.adapters.source_metadata import codex_session_origin, metadata_record, read_jsonl_metadata
+from harness_mem.adapters.source_metadata import metadata_record, read_jsonl_metadata
 from harness_mem.core.interfaces.memory_backend import MemoryBackend
 from harness_mem.core.schemas.observation import Observation
 from harness_mem.transcript_chunking import source_uri_from_path
@@ -86,12 +86,12 @@ class CodexAdapter:
                     message=f"Codex transcript path is not a directory: {root}", path=root,
                 )
                 continue
-            for path in root.glob("**/rollout-*.jsonl"):
+            for path in rollout_files(root, recursive=True):
                 try:
                     if not path.is_file() or path.stat().st_size / 1024 < min_size_kb:
                         continue
                     roots, header = read_jsonl_metadata(path, client="codex")
-                    session_id = str(header.get("id") or path.stem.removeprefix("rollout-"))
+                    session_id = str(header.get("id") or rollout_stem(path).removeprefix("rollout-"))
                     record = metadata_record(
                         path, session_id, project_roots=roots, source_kind=source_kind,
                         metadata_paths=[path],
@@ -152,7 +152,7 @@ class CodexAdapter:
                     path=root,
                 )
                 continue
-            for session_file in root.glob("**/rollout-*.jsonl"):
+            for session_file in rollout_files(root, recursive=True):
                 self._append_session_record(
                     sessions,
                     session_file,
@@ -189,7 +189,7 @@ class CodexAdapter:
             size_kb = stat_result.st_size / 1024
             if size_kb < min_size_kb:
                 return
-            header = self._read_session_header(session_file, issues=issues)
+            _, header = read_jsonl_metadata(session_file, client="codex")
             cwd = str(header.get("cwd") or "")
             if effective_scope == "project" and effective_project_root is not None:
                 if not cwd or not _is_path_within(Path(cwd), effective_project_root):
@@ -197,7 +197,7 @@ class CodexAdapter:
             sessions.append({
                     "path": session_file,
                     "name": session_file.name,
-                    "session_id": str(header.get("id") or session_file.stem.removeprefix("rollout-")),
+                    "session_id": str(header.get("id") or rollout_stem(session_file).removeprefix("rollout-")),
                     "size_kb": size_kb,
                     "size_bytes": stat_result.st_size,
                     "size": f"{size_kb:.1f}KB",
@@ -206,9 +206,7 @@ class CodexAdapter:
                     "mtime_ns": stat_result.st_mtime_ns,
                     "cwd": cwd,
                     "source_kind": source_kind,
-                    "codex_session_origin": codex_session_origin([
-                        {"type": "session_meta", "payload": header},
-                    ]),
+                    "codex_session_origin": header["codex_session_origin"],
                 })
         except OSError as exc:
             self._append_issue(
@@ -260,6 +258,8 @@ class CodexAdapter:
         meta: dict[str, Any],
         turns: list[dict[str, Any]],
     ) -> Observation:
+        if meta.get("native_session_id") not in (None, session_id):
+            raise ValueError("Codex header does not match the selected session")
         if not turns:
             raise ValueError(f"Codex session {session_id} contained no transcript turns")
         raw_content = render_codex_conversation(turns)
@@ -308,7 +308,7 @@ class CodexAdapter:
         if self.backend is None:
             raise RuntimeError("CodexAdapter.sync_session requires an initialized backend")
         native_bytes = session_path.read_bytes()
-        native_text = native_bytes.decode("utf-8", errors="replace")
+        native_text = decode_rollout_bytes(session_path, native_bytes).decode("utf-8-sig", errors="replace")
         meta, turns = self.parse_jsonl_session(
             session_path,
             issues=issues,
@@ -423,39 +423,6 @@ class CodexAdapter:
     @staticmethod
     def _session_sort_key(session: SessionRecord) -> datetime:
         return session_sort_key(session)
-
-    def _read_session_header(self, session_path: Path, *, issues: list[Issue] | None = None) -> dict[str, Any]:
-        fallback: dict[str, Any] = {}
-        try:
-            with session_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-                for _ in range(50):
-                    line = handle.readline()
-                    if not line:
-                        break
-                    try:
-                        record = json.loads(line.strip())
-                    except json.JSONDecodeError:
-                        continue
-                    payload = record.get("payload")
-                    if not isinstance(payload, dict):
-                        continue
-                    if record.get("type") == "session_meta":
-                        return payload
-                    if not fallback and isinstance(payload.get("cwd"), str):
-                        fallback = {
-                            "cwd": payload.get("cwd"),
-                            "id": payload.get("id"),
-                            "timestamp": payload.get("timestamp"),
-                        }
-        except OSError as exc:
-            self._append_issue(
-                issues,
-                level="warning",
-                code="session_header_read_failed",
-                message=f"Failed to read Codex session header {session_path}: {exc}",
-                path=session_path,
-            )
-        return fallback
 
     async def _existing_session_ids(self, project_name: str | None) -> set[str]:
         if self.backend is None:

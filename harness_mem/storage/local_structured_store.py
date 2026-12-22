@@ -263,6 +263,12 @@ class LocalStructuredStore(
                 payloads.append(payload)
         return payloads
 
+    def list_owned_knowledge(self, owner: str) -> list[dict[str, Any]]:
+        if self.canonical_mode and self._canonical is not None:
+            return self._canonical.list_owned_knowledge(owner)
+        return [row for row in self.list_record_payloads("knowledge_entries")
+                if (row.get("knowledge_project") or row["project_name"]) == owner]
+
     def hard_delete_record(self, collection: str, entity_id: str) -> bool:
         """Erase canonical/blob truth and all derived index rows for one record."""
 

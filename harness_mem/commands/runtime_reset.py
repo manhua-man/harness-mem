@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 from harness_mem.adapters.codex.archive_adapter import DEFAULT_ARCHIVE_DIR
+from harness_mem.adapters.codex_rollout import rollout_files
 from harness_mem.maintenance_lock import exclusive_maintenance_run
 from harness_mem.storage.local_memory_backend import DEFAULT_DATA_DIR
 
@@ -28,7 +29,7 @@ def _is_within(child: Path, parent: Path) -> bool:
 def _archive_sources(archive_dir: Path) -> list[Path]:
     if not archive_dir.is_dir():
         raise ValueError(f"archive source directory is unavailable: {archive_dir}")
-    sources = sorted(archive_dir.glob("rollout-*.jsonl"))
+    sources = sorted(rollout_files(archive_dir))
     if not sources:
         raise ValueError(f"archive source directory has no rollout sessions: {archive_dir}")
     return [source.resolve() for source in sources if source.is_file()]

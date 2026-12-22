@@ -63,6 +63,7 @@ def tool_wake(
             "message": "Project memory storage is not ready.",
             "action": "Run python -m harness_mem.cli doctor.",
         }
+    source_kinds: dict[str, tuple[str, ...]] = {}
     try:
         current_entries = asyncio.run(
             search_current_knowledge(
@@ -70,11 +71,13 @@ def tool_wake(
                 project_name=resolved,
                 query=current_task,
                 expand_long_query=True,
+                source_kinds=source_kinds,
             )
             if current_task
             else list_current_knowledge(
                 backend,
                 project_name=resolved,
+                source_kinds=source_kinds,
             )
         )
     except (OSError, ValueError, sqlite3.Error):
@@ -90,7 +93,7 @@ def tool_wake(
         else {}
     )
     project_candidates = memory_candidate_projector(
-        current_entries, query=current_task, project_name=resolved, scope=scope,
+        current_entries, query=current_task, project_name=resolved, scope=scope, source_kinds=source_kinds,
     )
     def render(page, reading, index):
         reading = dict(reading)

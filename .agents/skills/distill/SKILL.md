@@ -1,26 +1,46 @@
 ---
 name: distill
-description: 用户要求整理已结束的对话、从历史对话保存有来源的长期知识，或接着整理上次中断的会话时使用。
+description: 用户要求整理已结束的讨论、保存有来源的知识、纠正旧决定或继续上次中断的整理时使用。
 ---
 
 # Distill
 
-当前 Agent 完整阅读会话、核对证据、决定值得保存的内容。Python 运行时管理来源版本、分段进度、事务和回读。用户只需描述要整理哪段对话；Agent 自行使用下列 Python 接口，保管批次引用和证据参数。全程使用当前宿主的执行能力。
+用户说明整理范围，当前 Agent 阅读原文、提炼并保存最终知识。运行时负责定位引文、检查版本、写入和回读。
 
-## 读取与恢复
+## 读取
 
-1. 在有本项目 Python 包的解释器中导入 `from harness_mem.distill import Distill`，建立 `d = Distill()`。一次整理始终使用同一个数据目录。
-2. 用 `d.sessions(project_root=当前工作区绝对路径)` 盘点。跨项目查找可省略 `project_root`。按用户所指的宿主、时间和内容定位返回的行，需要辨认来源时用 `d.source(session=行, offset=位置)`。多个来源均符合且无法判定时，用会话主题让用户选择。
-3. 用户泛指“上次的对话”时，先看当前项目盘点结果中的 `batch_continuation`。若有唯一待续批次，核对其中来源与用户意图；相符就用 `d.prepare(batch_id=原批次)` 续读冻结版本。后开的整理或检索聊天可能更新。用户明确指定其他来源时按指定选择，有歧义时按主题澄清。新批次调用 `d.prepare(sessions=选中的行列表)`，保存返回的 `batch_id`，后续凭它恢复。
-4. 每次读取返回的 `chunks` 中每段完整 `raw_content`，按 `chunk_index` 记录可能对将来有用的知识点、纠正、证据位置和待办。读完一段才调用 `d.checkpoint(job_id, chunk_id, packet["lease_owner"], {"summary": 实际阅读笔记})`，其中 `job_id = packet["distill_job_id"]`。用原批次继续直到 `distill_status == "reviewing"`。这时 `chunk_results` 包含先前的阅读笔记。被中断且尚未提交的读取可以使用原租约继续；租约失效后重新领取未完成段。
-5. 用户要求暂停时调用 `d.prepare(batch_id=原批次, pause=True)`。收到继续请求后使用 `continue_batch=True`；自然中断后直接用原批次。查看失败原因，按返回结果决定是否显式重试。检测到版本或授权变化时报告受影响的范围。
+在安装了本包的 Python 环境中使用 `from harness_mem.distill import Distill` 和 `d = Distill()`。用 `d.sessions(project_root=项目绝对路径)` 盘点，跨项目时省略项目参数。泛指上次对话时先看 `batch_continuation`。按宿主、时间和主题选择 `sessions` 中的行，必要时用 `d.source(行)` 辨认。仍有歧义时请用户按主题区分。
 
-## 判断与提交
+用 `p = d.open(sessions=选中的行列表)` 打开，记下 `batch_id`。阅读 `p["text"]` 和 `related` 中的旧知识。若 `last` 为假，读完这页再调用 `p = d.advance(p, note=可选阅读笔记)`。中断后用 `d.open(batch_id=原批次)` 返回未读页，已读笔记在 `reading_notes`。跨进程可传入 `p["page"]`。翻页进度只能表示程序读取了内容，语义判断由你完成。
 
-- 对照准备结果中的 `current_knowledge` 和模块目录，按需调用 Search 查同主题的完整旧正文。每个点只保留一个可独立回答以后问题的事实，写清仍适用的条件、日期、例外或未定状态。一次性过程进会话总结，真实未完成动作进 `unfinished_work`。
-- 如果决定取决于对照测量或阈值，在同条知识正文里保留决定所用的比较条件、数值和判断依据。区分原会话报告的数值和可独立核实的测量；有出入时保留各自的来源。
-- 在审阅阶段用 `d.read(job_id, exchange_indexes=[交换序号])` 核对含角色、原文和摘要的证据窗口。技术事实核对当前文件或实际返回结果；明确区分用户决定、助手报告、已观察到的操作。Codex 准备结果中若提供原生阅读问题，取 `packet["native_evidence"]["review_questions"]["arguments"]["native_evidence"]` 交给 `d.read(job_id, native_evidence=请求)`；同理用 `read` 请求查有关操作记录。按 `next_offset` 继续读至所需记录完整，证据不足的范围保留说明。
-- 取 `packet["finalize_contract"]["args_template"]` 作为填表参考，用实际内容替换示例。每个写入点填写标题、正文、模块、处置、证据依据及核验结果。`verification_refs` 使用原文窗口的交换序号、角色和 `content_sha256`；`review.evidence` 的 `ref` 及相应角色内的 `message_index` 均从 1 开始，`quote` 必须是可定位的原句。补充、确认或替换时带入准确的旧条目。缺少证据或没有独立长期用途的点可不写。
-- 由 Agent 填写会话总结、最后用户要求、实际结果、证据覆盖及遗留事项。调用 `d.finish(job_id, semantic_review=会话审阅, memory_points=各点)`。未通过时按具体错误回查来源或修正判断。收到变化和回读结果后再向用户报告保存的内容及剩余问题。多场会话继续用原批次处理下一场。
-- 遇到无法继续的错误，在聊天里说明已保存的进度、尚未入库的内容及原因。只有用户明确要求导出文档时，才在业务项目中创建会话总结文件。
-- 结果提供 `resume_deferred` 且用户要求重审时，用 `d.revisit(job_id)` 找回原来源的未解决点。用户要求清理已处理原文时先用 `d.cleanup(batch_id)` 核实冻结批次、保留成果和删除范围。明确授权物理删除后才用 `d.cleanup(batch_id, apply=True)`。平时整理保留原文。
+## 整理与保存
+
+读到最后一次纠正，按下次会用到的语言命名。把同一决定的理由、适用条件、例外和反例写在一起。能独立更新的结论可以分条。长会话注意话题切换，区分临时配置与持续需求、用户决定与助手建议、已采纳与待定方向。Codex 语音交接读 `input`，转写中的助手发言归助手。
+
+来源项目由会话确定，知识归属按内容判断。跨项目时在条目中写 `owner`，明确通用的要求可归入「全局协作」。用 `d.find(p, 关键词, where="knowledge")` 查同项目旧知识，也可用 `from harness_mem.search import read_project` 和 `read_project(归属项目名)` 通读目标项目。按需复用已有 `topic` 路径。
+
+将核实后的最终知识一次交给 `save`。只需提交实际保留的内容，例子中的引文必须替换成当前会话原话。
+
+```python
+result = d.save(p, [
+    {"title": "什么时候可以导出报告",
+     "text": "导出报告前须得到用户确认。",
+     "quote": {"user": "经我确认后再导出报告"}}
+], outcome="确定了报告导出条件。")
+```
+
+原样摘录可省略 `quote`，改写时给一段或多段原话，引用可跨轮。助手报告只支持当时的记述，保留能指导后续工作的经验和当时范围。当前文件事实用 `{"file": 项目内相对路径, "quote": 文件原文}` 在原项目单独保存。
+
+一次性信息写进 `outcome` 或 `session_notes=[...]`，未完成事项用 `pending=[...]`，分歧用 `conflicts=[...]`。只有会话总结时用 `d.save(p, [], outcome=本场结论)`。若页面有 `legacy_review`，沿用其中的 `notes` 和原 `decisions` 接续旧批次，缺少原决定时根据 `legacy_review.candidates` 的来源和归属核实后处理。
+
+## 只在需要时补证或处理冲突
+
+- `d.find(p, 原话)` 查上下文。重句可加长引文或用 `{"user": 原话}`、`{"assistant": 原话, "near": 同一消息里的另一段原话}`。要追溯关键条件或未决状态，可在引文对象中用 `for` 或 `open` 指向正文里的对应短语。
+- 核对 Codex 的真实操作用 `d.find(p, 关键词, where="tools")` 查成对的调用与返回。把 `{"result": 返回原话, "for": 正文中的对应短语}` 加入引文列表，保留对应对话引文。多处匹配时补 `call` 片段或取所选结果的 `choice`。查找有 `more` 时用作下一次的 `offset`。
+- 遇到 `needs_review` 查看 `issues`，修正后重交整组。相同知识可自动确认。遇到近似或同名知识，对照完整旧文。各自有独立用途时用 `keep_both=True`。确认同一主题、保留了仍适用的含义后，才加 `replace`（旧条目的 `choice`）和 `why`（改动理由）。旧文变化后重新判断。
+
+## 交付
+
+检查 `success`、实际知识变更、会话笔记和待办。回读确认写入结果，内容完整性仍须对照原意判断。用户要清单时列项目、主题和正文，要求比较时再列差异。失败时说明影响及能否继续。提交响应丢失时用相同页和内容重试。
+
+再次 `open` 原批次处理下一场，直到返回批次结果。暂停或恢复时给 `open` 传 `pause=True` 或 `continue_batch=True`。原文清理另行预览 `d.cleanup(批次)`，仅在用户明确授权相应物理删除后才传 `apply=True`。

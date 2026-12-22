@@ -442,7 +442,9 @@ def test_cursor_cross_store_cleanup_preserves_results_and_retries(native_archive
         replay = prepare(**batch, apply_cleanup=True)
         assert replay["counts"] == {"already_deleted": 1}, replay
         found = handlers.tool_search_memory(query=title, project_name="project", scope="project", detail="full")
-        assert found["memories"] == [{"title": title, "statement": statement}]
+        assert found["memories"] == [{
+            "title": title, "statement": statement, "source": {"kind": "repository"},
+        }]
         assert note.read_bytes() == note_before
         assert reopened.structured_store.list_record_payloads("task_handoffs", strict=True) == handoffs
         if scenario == "normal":

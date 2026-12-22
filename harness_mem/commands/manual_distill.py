@@ -7,7 +7,6 @@ from collections import Counter
 from contextlib import closing, nullcontext
 from datetime import datetime, timezone
 from hashlib import sha256
-import json
 from pathlib import Path
 import re
 import sqlite3
@@ -20,7 +19,7 @@ from harness_mem.commands.distill_result import (
     DEFERRED_REVIEW_PIPELINE, deferred_review, distill_unfinished_work, project_distill_result,
 )
 from harness_mem.commands.session_inventory import (
-    collect_session_inventory, completed_job_ids, current_entries, session_reference,
+    collect_session_inventory, completed_job_ids, completion_proven, current_entries, session_reference,
 )
 from harness_mem.core.schemas.session_distill import SessionDistillJob
 from harness_mem.core.schemas.transcript import TranscriptSource
@@ -36,33 +35,16 @@ _NATIVE_BINDING_FAILED = "selected_native_binding_failed"
 
 
 def runtime_fingerprint() -> str:
-    """Pin the executing package bytes, not just its declared version."""
-    import harness_mem
-    package = Path(harness_mem.__file__).parent
-    digest = sha256(str(harness_mem.__version__).encode())
-    for path in sorted(package.rglob("*.py")):
-        digest.update(path.relative_to(package).as_posix().encode())
-        digest.update(path.read_bytes())
-    return digest.hexdigest()
+    """A diagnostic release marker. Revision checks use the frozen source."""
+    from harness_mem import __version__
+
+    return __version__
 
 
 def _bound_manifests(backend: Any, job: SessionDistillJob):
     store = ManualBatchStore(backend.data_dir)
-    for path in sorted(store.root.glob("*.json")):
-        if path.is_symlink():
-            continue
-        header = json.loads(path.read_text(encoding="utf-8"))
-        device_scope = header.get("scope") == "all"
-        if not device_scope and (header.get("project_name") != job.project_name
-                or normalized_root(header.get("project_root", "")) != normalized_root(job.project_root)):
-            continue
-        if job.id not in (header.get("bindings") or {}).values():
-            continue
-        manifest = store.load(path.stem, header["project_name"] if device_scope else job.project_name,
-                              "" if device_scope else job.project_root)
-        for ref, job_id in manifest["bindings"].items():
-            if job_id == job.id:
-                yield store, manifest, ref
+    revision = backend.transcript_store.get_revision(job.source_id, job.source_revision)
+    return store.bindings_and_pause(job, revision)[0]
 
 
 def paused_batch_error(backend: Any, job: SessionDistillJob | None) -> str | None:
@@ -82,16 +64,22 @@ def paused_batch_error(backend: Any, job: SessionDistillJob | None) -> str | Non
     return None
 
 
-def manual_job_guard(backend: Any, job: SessionDistillJob, *, check_archive: bool = True) -> str | None:
-    reason = _manual_job_block(backend, job, check_archive=check_archive)
+def manual_job_guard(backend: Any, job: SessionDistillJob, *, check_archive: bool = True,
+                     batch_id: str | None = None) -> str | None:
+    reason = _manual_job_block(backend, job, check_archive=check_archive, batch_id=batch_id)
     return "manual_batch_stopped" if reason == _NATIVE_BINDING_FAILED else reason
 
 
-def _manual_job_block(backend: Any, job: SessionDistillJob, *, check_archive: bool = True) -> str | None:
+def _manual_job_block(backend: Any, job: SessionDistillJob, *, check_archive: bool = True,
+                      reading_completion: bool = False, batch_id: str | None = None) -> str | None:
     if not (job.manual_only or job.retain_source):
-        return None
+        # A paused selection can already cover an unbound revision.
+        return paused_batch_error(backend, job)
     from harness_mem.commands import session_inventory
     revision = backend.transcript_store.get_revision(job.source_id, job.source_revision)
+    bindings, paused = ManualBatchStore(backend.data_dir).bindings_and_pause(job, revision)
+    if paused:
+        return "batch_paused"
     if revision is None:
         return "manual_source_revision_missing"
     try:
@@ -107,13 +95,13 @@ def _manual_job_block(backend: Any, job: SessionDistillJob, *, check_archive: bo
         if (previous is None or previous.source_id != job.source_id or previous.source_revision != job.source_revision
                 or previous.status != "completed" or previous.id == job.id):
             return "manual_source_revision_missing"
-        inherited = paused_batch_error(backend, previous) or manual_job_guard(
-            backend, previous, check_archive=check_archive,
-        )
+        inherited = manual_job_guard(backend, previous, check_archive=check_archive)
         if inherited:
             return inherited
+    if batch_id is not None and not any(m["batch_id"] == batch_id for _, m, _ in bindings):
+        return "原文页不属于这个批次。"
     stopped_reasons = set()
-    for _store, manifest, ref in _bound_manifests(backend, job):
+    for _store, manifest, ref in bindings:
         if manifest["state"] == "stopped":
             reason = manifest["failures"].get(ref)
             if reason not in {_NATIVE_BINDING_FAILED, "manual_batch_stopped"}:
@@ -128,6 +116,12 @@ def _manual_job_block(backend: Any, job: SessionDistillJob, *, check_archive: bo
     # Only recover when the underlying binding failure is still evidenced.
     if _NATIVE_BINDING_FAILED in stopped_reasons:
         return _NATIVE_BINDING_FAILED
+    # A different selection may have echoed the old stop. Once its original
+    # cause is gone, let prepare *read* an already sealed receipt. All actual
+    # stops above, write guards, and the other selection's state stay intact.
+    if (reading_completion and stopped_reasons == {"manual_batch_stopped"}
+            and job.status == "completed" and job.completion_disposition is not None):
+        return None
     return "manual_batch_stopped" if stopped_reasons else None
 
 
@@ -967,6 +961,44 @@ def _retained_hold(manifest: dict, *, error: str) -> dict:
     }
 
 
+def _saved_no_write_handoff(backend: Any, job: SessionDistillJob) -> bool:
+    """Recheck the saved tasks before accepting a no-write handoff."""
+    if (job.completion_disposition != "handoff" or job.output_candidate_ids
+            or job.semantic_review.get("zero_candidate_challenge")
+            or not job.semantic_review.get("unfinished_work") or not completion_proven(job, {})):
+        return False
+    recorded = job.promotion_summary["readback"]["handoff_ids"]
+    saved = set()
+    for identity in recorded:
+        try:
+            row = backend.structured_store.read_record_payload("task_handoffs", identity)
+        except (OSError, KeyError, ValueError):
+            return False
+        if (not row or row.get("id") != identity or row.get("project_name") != job.project_name
+                or (row.get("context") or {}).get("distill_job_id") != job.id):
+            return False
+        saved.update(str(item).strip() for item in row.get("next_steps") or [row.get("summary")])
+    return set(distill_unfinished_work(job)) <= saved
+
+
+def _can_retry_handoff_stop(backend: Any, manifest: dict) -> bool:
+    failures = manifest["failures"]
+    if "completed_job_needs_verification" not in failures.values():
+        return False
+    for reference in manifest["sessions"]:
+        ref = reference["reference_id"]
+        reason = failures.get(ref)
+        if not reason or (reason == "selected_source_unreadable" and ref not in manifest["bindings"]):
+            continue
+        if reason != "completed_job_needs_verification" or ref not in manifest["bindings"]:
+            return False
+        job = backend.transcript_store.get_distill_job(manifest["bindings"][ref])
+        if (job is None or not _same_job_scope(job, manifest, reference, backend.transcript_store)
+                or not _saved_no_write_handoff(backend, job)):
+            return False
+    return True
+
+
 def prepare_manual_batch(
     backend: Any, *, project_name: str, project_root: Path | None, batch_id: str | None,
     sessions: list[dict] | None, prepare: Callable[..., dict], prepare_options: dict,
@@ -1060,7 +1092,10 @@ def prepare_manual_batch(
             )
             return {**paused, "paused": True}
         if manifest["state"] == "stopped":
-            return _retained_hold(manifest, error="batch_stopped")
+            if not retry_failures or not _can_retry_handoff_stop(backend, manifest):
+                return _retained_hold(manifest, error="batch_stopped")
+            manifest = store.retry_verified_handoff(manifest)
+            retry_failures = False
         if continue_batch and manifest["state"] == "paused":
             manifest = store.resume_paused(batch_id, project_name, root_text)
         if manifest["state"] == "paused":
@@ -1127,7 +1162,9 @@ def prepare_manual_batch(
                             store.record_failure(batch_id, project_name, root_text, ref, "selected_source_import_failed")
                             continue
                         job = backend.transcript_store.get_distill_job(synced.distill_job_id) if synced.distill_job_id else None
-                if job is None or not _same_job_scope(job, manifest, reference, backend.transcript_store):
+                if (job is None or job.project_name != row["project_name"]
+                        or normalized_root(job.project_root) != normalized_root(row["project_root"])
+                        or not _same_job_scope(job, manifest, reference, backend.transcript_store)):
                     store.record_failure(batch_id, project_name, root_text, ref, "source_changed_during_import", stop_batch=True)
                     return {"success": False, "batch_id": batch_id, "status": "stopped", "error": "source_changed_during_import"}
                 manifest = store.bind_job(
@@ -1179,7 +1216,7 @@ def prepare_manual_batch(
                                 "error": "selected_native_binding_failed"}
             if not cleaned:
                 backend.transcript_store.release_other_manual_revisions(job)
-            guard = None if cleaned else _manual_job_block(backend, job)
+            guard = None if cleaned else _manual_job_block(backend, job, reading_completion=True)
             if guard == _NATIVE_BINDING_FAILED:
                 # A failed selection keeps its original job and leases blocked.
                 # Only a separate selection can restart a never-checkpointed read.
@@ -1200,6 +1237,10 @@ def prepare_manual_batch(
                 else:
                     guard = "manual_batch_stopped"
             if guard:
+                if guard == "batch_paused":
+                    # Another batch holds this revision. Never turn a user
+                    # pause into a permanent integrity failure for either one.
+                    return {"success": False, "batch_id": batch_id, "error": guard}
                 if guard == _ARCHIVE_CHANGED:
                     manifest = store.record_failure(batch_id, project_name, root_text, ref, guard)
                     continue
@@ -1208,11 +1249,15 @@ def prepare_manual_batch(
             if not cleaned:
                 job = backend.transcript_store.reserve_manual_distill_job(job.id)
                 backend.transcript_store.retain_distill_source(job.id)
-            entries = current_entries(Path(backend.data_dir), project_name if not device_scope else None)
-            project_jobs = [value for value in backend.transcript_store.list_distill_jobs(project_name=project_name if not device_scope else None)
-                            if project_root is None or normalized_root(value.project_root) == normalized_root(project_root)
+            entries = current_entries(Path(backend.data_dir), job.project_name)
+            project_jobs = [value for value in backend.transcript_store.list_distill_jobs(project_name=job.project_name)
+                            if normalized_root(value.project_root) == normalized_root(job.project_root)
                             or value.id == job.id]
             proven, superseded = completed_job_ids(project_jobs, entries)
+            if (job.id in proven and job.completion_disposition == "handoff" and not job.output_candidate_ids
+                    and not job.semantic_review.get("zero_candidate_challenge")
+                    and not _saved_no_write_handoff(backend, job)):
+                proven.discard(job.id)
             if job.status == "completed" and job.completion_disposition is not None and job.id not in proven:
                 store.record_failure(batch_id, project_name, root_text, ref, "completed_job_needs_verification", stop_batch=True)
                 return {"success": False, "batch_id": batch_id, "status": "stopped", "error": "completed_job_needs_verification"}
@@ -1268,7 +1313,7 @@ def prepare_manual_batch(
                 return {**packet, "batch_id": batch_id, "batch_progress": progress["progress"], "batch_stopped": stop}
             if packet.get("distill_status") == "completed":
                 continue
-            return {**packet, "batch_id": batch_id, "batch_progress": progress["progress"], "next_after_finalize": "Distill.prepare(batch_id=original_batch_id)"}
+            return {**packet, "batch_id": batch_id, "batch_progress": progress["progress"], "next_after_finalize": "Distill.open(batch_id=original_batch_id)"}
         result = inspect_manual_batch(Path(backend.data_dir), project_name=project_name, project_root=project_root, batch_id=batch_id, check_new=False)
         if source_issues:
             result["source_issues"] = source_issues

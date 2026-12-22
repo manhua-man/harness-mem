@@ -86,6 +86,63 @@ def test_snapshot_round_trips_and_updates_current_revision(tmp_path: Path) -> No
     store.close()
 
 
+def test_frozen_chunk_ranges_keep_utf8_and_existing_revisions(tmp_path: Path) -> None:
+    old_source, old_chunks = _snapshot("earlier inline input")
+    store = TranscriptStore(tmp_path)
+    store.save_snapshot(old_source, old_chunks)
+    store.close()
+    text = "中文😀\x00 first line\r\n下一页 still UTF-8。\n" * 4
+    source, chunks = _snapshot(text)
+    store = TranscriptStore(tmp_path, compact_chunks=True)
+    assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 7
+    store.save_snapshot(source, chunks)
+    job = store.enqueue_distill_job(source.id)
+    store.close()
+
+    reader = TranscriptStore(tmp_path, read_only=True)
+    try:
+        assert reader.list_chunks(source.id, source_revision=old_source.source_revision) == old_chunks
+        assert reader.list_chunks(source.id) == chunks
+        assert reader.reconstruct(source.id) == text
+        assert reader.reconstruct_raw(source.id) == text.encode()
+        rows = reader._conn.execute("SELECT data FROM transcript_chunks WHERE source_revision=?",
+                                    (source.source_revision,)).fetchall()
+        assert len(rows) > 1 and all("raw_content" not in json.loads(r[0]) for r in rows)
+    finally:
+        reader.close()
+    store = TranscriptStore(tmp_path)
+    try:
+        assert store._conn.execute("PRAGMA user_version").fetchone()[0] == 8
+        pages = store.claim_distill_chunks(job.id, lease_owner="test", limit=None)
+        assert [chunk for chunk, _ in pages] == chunks
+        store._conn.execute("UPDATE transcript_source_revisions SET raw_bytes=? WHERE source_revision=?",
+                            (b"broken", source.source_revision))
+        with pytest.raises(ValueError, match="hash validation"):
+            store.list_chunks(source.id)
+    finally:
+        store.close()
+
+
+def test_distinct_native_content_remains_independently_readable(tmp_path: Path) -> None:
+    store = TranscriptStore(tmp_path, compact_chunks=True)
+    source, chunks = _snapshot("normalized")
+    raw = b'{"text":"normalized"}'
+    source.raw_sha256 = sha256_bytes(raw)
+    source.raw_size_bytes = len(raw)
+    source.source_revision = transcript_bytes_revision(raw)
+    for chunk in chunks:
+        chunk.source_revision = source.source_revision
+    try:
+        store.save_snapshot(source, chunks, raw_bytes=raw)
+        assert store.reconstruct_raw(source.id) == raw
+        assert store.reconstruct(source.id) == "normalized"
+        store._conn.execute("DELETE FROM transcript_chunks WHERE source_id=?", (source.id,))
+        with pytest.raises(ValueError, match="chunks are missing"):
+            store.reconstruct(source.id)
+    finally:
+        store.close()
+
+
 def test_snapshot_validation_rolls_back_incomplete_write(tmp_path: Path) -> None:
     store = TranscriptStore(tmp_path)
     source, chunks = _snapshot("complete transcript\n")

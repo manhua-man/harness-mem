@@ -58,8 +58,7 @@ def existing_batch_inventory(data_dir: Path, *, project_root: Path | None = None
                 "selected": len(manifest["sessions"]), "remaining": None,
                 "reason": str(exc), "completion_verified": False,
             }}
-        reference = {"batch_id": manifest["batch_id"], "project_name": manifest["project_name"],
-                     **({"project_root": str(root)} if root is not None else {})}
+        reference = {"batch_id": manifest["batch_id"]}
         batches.append({"batch_id": manifest["batch_id"], "scope": scope,
                         "project_name": manifest["project_name"], "project_root": manifest["project_root"],
                         "state": manifest["state"], "status": progress["status"],
@@ -72,7 +71,7 @@ def existing_batch_inventory(data_dir: Path, *, project_root: Path | None = None
     return {"batches": batches, "batch_count": len(batches), "processing_unchanged": True,
             "batch_continuation": {"resolution": resolution, "candidate_count": len(candidates),
                                    "references": [row["resume_arguments"] for row in candidates],
-                                   "next_step": "Call Distill.prepare with the selected batch reference. Resume a user pause with continue_batch=True."}}
+                                   "next_step": "Call Distill.open(batch_id=...) for the selected batch. Resume a user pause with continue_batch=True."}}
 
 
 def _project_context_labels(data_dir: Path) -> dict[str, set[str]]:
@@ -87,8 +86,8 @@ def _project_context_labels(data_dir: Path) -> dict[str, set[str]]:
         try:
             profile = json.loads(path.read_text(encoding="utf-8"))
             root, name = normalized_root(profile.get("project_root", "")), profile.get("project_name")
-            if root and isinstance(name, str) and name:
-                known.setdefault(root, set()).add(name)
+            if root and isinstance(name, str) and name.strip():
+                known.setdefault(root, set()).add(name.strip())
         except (OSError, ValueError, TypeError, AttributeError):
             continue
     return known
@@ -106,6 +105,41 @@ def automatic_project_names(
         base = Path(root).name
         result[root] = base if base in existing or not existing else existing[0]
     return result
+
+
+def _capture_owners(sources, labels: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Retain unambiguous write names, independently of host/session filters."""
+    owners: dict[str, set[str]] = {}
+    captured: dict[str, set[str]] = {}
+    for source in sources:
+        if source.coverage != "complete" or source.project_name == "global":
+            continue
+        root = normalized_root(source.project_root)
+        owners.setdefault(source.project_name, set()).add(root)
+        if root:
+            captured.setdefault(root, set()).add(source.project_name)
+    for root, names in captured.items():
+        labels.setdefault(root, names)
+    return owners
+
+
+def _device_project_name(root: str, labels: dict[str, set[str]], owners: dict[str, set[str]]) -> str:
+    """Keep one automatic write namespace per verified workspace.
+
+    Knowledge storage scopes by name. A duplicate basename or profile label
+    must not grant access to another root's notes. Existing captures take
+    precedence over discovery order, including on later, narrower scans.
+    """
+    names = labels.get(root, set())
+    preferred = next(iter(names)) if len(names) == 1 else Path(root).name.strip()
+    qualified = f"{preferred}-{sha256(root.encode()).hexdigest()[:12]}"
+    if (not preferred or preferred == "global" or owners.get(qualified) == {root}
+            or owners.get(preferred, set()) - {root}):
+        preferred = qualified
+    if owners.get(preferred, set()) - {root}:
+        raise ValueError("ambiguous project name for the selected workspace")
+    owners.setdefault(preferred, set()).add(root)
+    return preferred
 
 
 def _metadata_source_uri(client: str, record: Mapping[str, Any]) -> str:
@@ -257,11 +291,15 @@ def resolve_session_scope(
         if len(names) > 1:
             raise ValueError("selected sessions have conflicting project bindings")
         bindings = _project_context_labels(data_dir)
-        automatic = automatic_project_names(data_dir, [str(root)], bindings=bindings)[normalized_root(root)]
-        # A current workspace profile can refresh a stale discovery label.
-        # Historical transcript roots never reserve or force a different name.
-        binding_exists = normalized_root(root) in bindings
-        name = project_name or (automatic if binding_exists else next(iter(names)) if names else automatic)
+        token = normalized_root(root)
+        automatic = automatic_project_names(data_dir, [str(root)], bindings=bindings)[token]
+        # Explicit labels remain selectable. Automatic root-only calls must
+        # reach the same namespace as a previous device-wide selection.
+        name = project_name or (automatic if token in bindings else next(iter(names), automatic))
+        if not project_name and (not names or token in bindings) and (data_dir / "transcript_ledger.sqlite").is_file():
+            with closing(TranscriptStore(data_dir, read_only=True)) as ledger:
+                owners = _capture_owners(ledger.list_sources(limit=None), bindings)
+            name = _device_project_name(token, bindings, owners)
         return name, root
     if selected:
         if (data_dir / "transcript_ledger.sqlite").is_file():
@@ -355,6 +393,9 @@ def completion_proven(job: SessionDistillJob, entries: dict[str, dict], *, super
         ids = point.get("canonical_truth_ids") or []
         if not ids or any(value not in entries and value not in (superseded or set()) for value in ids):
             return False
+        if any(entries[value].get("knowledge_project") != point.get("knowledge_project")
+               for value in ids if value in entries):
+            return False
         if any(value in entries for value in point.get("replaced_truth_ids") or []):
             return False
     # Legacy completion without readback remains needs_verification.
@@ -365,8 +406,20 @@ def completion_proven(job: SessionDistillJob, entries: dict[str, dict], *, super
         return True
     if not job.semantic_review.get("zero_candidate_challenge"):
         if receipt.get("handoff_ids") and job.semantic_review.get("unfinished_work"):
-            return bool(job.semantic_review.get("promotion_decision") == "partial"
-                        and str(job.semantic_review.get("session_summary") or "").strip())
+            # No knowledge promoted and project work still open are compatible.
+            # Only certify the no-write case when the finalizer read back the
+            # actual follow-up, not merely the Agent's proposed work list.
+            ids = receipt["handoff_ids"]
+            work = job.semantic_review["unfinished_work"]
+            saved = summary.get("unfinished_work")
+            return bool(
+                job.completion_disposition == "handoff" and receipt.get("mode") == "no_write"
+                and job.semantic_review.get("promotion_decision") in {"partial", "no_promotion"}
+                and str(job.semantic_review.get("session_summary") or "").strip()
+                and isinstance(ids, list) and all(isinstance(i, str) and i.strip() for i in ids)
+                and isinstance(work, list) and isinstance(saved, list)
+                and all(isinstance(w, str) and w.strip() and w.strip() in saved for w in work)
+            )
         return bool(
             job.completion_disposition == "no_candidate"
             and job.semantic_review.get("promotion_decision") == "no_promotion"
@@ -449,12 +502,16 @@ def collect_session_inventory(
     config = load_merged_config(str(project_root) if project_root is not None and project_root.is_dir() else None)
     adapter_factory = adapter_factory or build_inspection_adapter
     project_bindings = _project_context_labels(data_dir) if project_root is None and not lightweight else {}
+    owners: dict[str, set[str]] = {}
     result = SessionInventory(project_name, normalized_root(project_root) if project_root is not None else "")
     sources = []
     jobs: list[SessionDistillJob] = []
     if (data_dir / "transcript_ledger.sqlite").is_file():
         with closing(TranscriptStore(data_dir, read_only=True)) as ledger:
-            sources = [source for source in ledger.list_sources(project_name=project_name if project_root is not None else None, limit=None)
+            available = ledger.list_sources(project_name=project_name if project_root is not None else None, limit=None)
+            if project_root is None and not lightweight:
+                owners = _capture_owners(available, project_bindings)
+            sources = [source for source in available
                        if (session_id is None or source.session_id == session_id)
                        and (source.client in selected or source.client == "codex-archive" and "codex" in selected)
                        and (project_root is None or normalized_root(source.project_root) == normalized_root(project_root))]
@@ -464,7 +521,7 @@ def collect_session_inventory(
     entries = current_entries(data_dir, project_name if project_root is not None else None)
     proven, _ = completed_job_ids(jobs, entries)
     seen_sources: set[str] = set()
-    by_identity: dict[tuple[str, str, str], dict] = {}
+    by_identity: dict[tuple[str, str, str, str], dict] = {}
     for client in selected:
         issues: list[dict[str, str]] = []
         try:
@@ -475,6 +532,12 @@ def collect_session_inventory(
             continue
         for issue in issues:
             result.issues.append({"client": client, "reason": issue.get("code", "source_scan_failed")})
+        if project_root is None and not lightweight:
+            # Previewing each session separately must resolve collisions in
+            # the same order as opening a batch of their verified references.
+            roots = {metadata_project_root(_metadata_roots(record)) for record in records}
+            for root in sorted(roots - {""}):
+                _device_project_name(root, project_bindings, owners)
         for record in records:
             if session_id is not None and record.get("session_id") != session_id:
                 continue
@@ -560,10 +623,12 @@ def collect_session_inventory(
             if archived_only and archive_state != "archived":
                 continue
             native_root = metadata_project_root(native.project_roots or [])
-            bindings = project_bindings.get(native_root, set())
-            # The complete source, rather than the inventory hint or caller's
-            # display label, proves the workspace for a new device-wide job.
-            owner = next(iter(bindings)) if len(bindings) == 1 else project_name
+            # Only complete native evidence can establish a workspace. A
+            # missing or conflicting root keeps its own locator namespace.
+            owner = project_name
+            if project_root is None:
+                owner = (_device_project_name(native_root, project_bindings, owners) if native_root
+                         else f"unassigned-{preliminary['source_id'].replace('-', '')[:12]}")
             source_id = transcript_source_id(client=client, project_name=owner, session_id=native.session_id, source_uri=native.source_uri)
             if project_root is None and selected_sessions is not None:
                 # Filter the fully read source by locator identity. Callers
@@ -574,7 +639,13 @@ def collect_session_inventory(
                            and item.get("source_id") in locators for item in selected_sessions):
                     continue
             reference = session_reference(client, native.session_id, source_id, f"sha256:{native.native_digest}")
+            # One locator is one visible native session, even if a previous
+            # correction explicitly used a different knowledge destination.
+            # Only a capture from this same workspace may supply its job.
+            seen_sources.update(source.id for source in record_sources)
             matching = [source for source in sources if source.client == client and source.session_id == native.session_id
+                        and source.project_name == owner
+                        and (project_root is not None or normalized_root(source.project_root) == native_root)
                         and (source.source_uri == native.source_uri or source.raw_sha256 == native.native_digest)]
             matching_jobs = [job for job in jobs for source in matching if job.source_id == source.id
                              and job.source_revision == source.source_revision
@@ -595,16 +666,16 @@ def collect_session_inventory(
             row = {**reference, "ownership": native.ownership, "readability": native.readability, "processing": processing,
                    "imported": bool(matching_jobs), "origin": "native", "revision_verified": True,
                    "archive_state": archive_state,
-                   "project_root": normalized_root(project_root) if project_root is not None else job.project_root if job is not None else native_root or metadata_project_root(_metadata_roots(record)),
-                   "project_name": job.project_name if project_root is None and job is not None else owner,
+                   "project_root": normalized_root(project_root) if project_root is not None else native_root,
+                   "project_name": owner,
                    **_codex_origin_fields(client, {"codex_session_origin": native.codex_session_origin}
                                           if native.codex_session_origin is not None else record),
                    **({"scope": "all"} if project_root is None else {})}
             row["metadata_reference_id"] = preliminary["reference_id"]
             if job is not None:
                 row["job_id"] = job.id
-            # Only identical host identity AND bytes deduplicate native copies.
-            key = (client, native.session_id, native.native_digest)
+            # Copies in different workspaces can have identical rendered prose.
+            key = (client, native.session_id, native.native_digest, owner)
             if native.native_digest and key in by_identity:
                 previous = by_identity[key]
                 if previous["ownership"] != row["ownership"]:

@@ -7,7 +7,7 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from harness_mem.core.schemas.session_distill import RetainedStateRef, SessionDistillJob
-from harness_mem.core.schemas.source_report import readable_knowledge_statement
+from harness_mem.core.schemas.source_report import project_knowledge_content
 
 
 _NO_WRITE_REASONS = {
@@ -33,8 +33,13 @@ def deferred_review(job: SessionDistillJob) -> dict[str, Any]:
         return {}
     return {
         "resume_deferred": {
-            "method": "revisit",
-            "arguments": {"job_id": job.id},
+            "arguments": {
+                "project_name": job.project_name,
+                "project_root": getattr(job, "project_root", None),
+                "distill_job_id": job.id,
+                "run_ingest": False,
+                "retry_failures": True,
+            },
             "pending": [{"reason": point.get("reason"),
                          "reason_codes": list(point.get("verification_reason_codes") or [])}
                         for point in points],
@@ -132,7 +137,8 @@ def distill_display_review(job: SessionDistillJob) -> dict[str, Any]:
         review["evidence_status"] = "partial"
         review["last_turn_status"] = "unfinished" if unfinished else "unknown"
     elif packet.get("answer_status") in {"ANSWERED", "NOT_APPLICABLE"} and not promotion.get("promoted"):
-        review["final_outcome"] = "本次未新增或替换长期记忆。"
+        outcome = review.get("_authored_outcome") if review.get("_authored_digest") else None
+        review["final_outcome"] = (f"{outcome}\n\n" if outcome else "") + "本次未新增或替换长期记忆。"
     return review
 
 
@@ -163,10 +169,12 @@ def project_distill_result(
                     continue
                 changes[entry_id] = {
                     "change": "added" if disposition == "add" else "replaced",
+                    **({"knowledge_project": entry["knowledge_project"]}
+                       if entry.get("knowledge_project") else {}),
                     "module": list(entry.get("module_path") or []),
-                    "title": str(entry["title"]),
-                    "statement": readable_knowledge_statement(
-                        str(entry["statement"]), entry.get("source_report")
+                    **project_knowledge_content(
+                        str(entry["title"]), str(entry["statement"]), entry.get("source_report"),
+                        source_kinds=[point["evidence_basis"]] if point.get("evidence_basis") else (),
                     ),
                 }
             removed.update(point.get("replaced_truth_ids") or [])

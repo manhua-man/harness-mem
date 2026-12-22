@@ -52,10 +52,12 @@ class AgentKnowledgeReview(BaseModel):
     undecided_state: str | None
     preserves_meaning: bool | None = Field(default=None, strict=True)
     same_topic: bool | None = Field(default=None, strict=True)
+    reviewed_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
+    knowledge_project: str | None = None
     evidence: list[ReviewEvidence] | None = Field(default=None, min_length=1, max_length=64)
     operations: list[ReviewOperation] = Field(default_factory=list, max_length=12)
 
-    @field_validator("reason", "undecided_state")
+    @field_validator("reason", "undecided_state", "knowledge_project")
     @classmethod
     def nonempty_line(cls, value: str | None) -> str | None:
         if value is not None and (not value.strip() or "\n" in value or "\r" in value):

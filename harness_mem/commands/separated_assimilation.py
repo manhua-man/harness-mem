@@ -64,6 +64,7 @@ from harness_mem.core.schemas.source_report import (
     report_output_scope_text,
     source_report_snapshot,
 )
+from harness_mem.core.schemas.knowledge import target_version
 from harness_mem.knowledge_validation import validate_atomic_knowledge_statement
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend
 from harness_mem.storage.local_project_profile_store import LocalProjectProfileStore
@@ -955,6 +956,8 @@ async def prepare_interactive_assimilation(
                 for point in validated["points"]:
                     if point["disposition"] not in {*_WRITING_DISPOSITIONS, "confirm"}:
                         continue
+                    if review.knowledge_project is not None and review.knowledge_project != project_name:
+                        point["knowledge_project"] = review.knowledge_project
                     if point["disposition"] != "confirm":
                         point["retained_conditions"] = list(review.conditions)
                         point["undecided_state"] = review.undecided_state
@@ -1014,6 +1017,11 @@ async def _interactive_proposal(
     handle_by_id = {truth_id: handle for handle, truth_id in prepared.truth_by_handle.items()}
     if any(target not in handle_by_id for target in targets):
         raise KnowledgeTargetError("要修改的旧记忆已变化，原内容未改动；请重新核对当前内容。")
+    if agent_review is not None and agent_review.reviewed_version:
+        offered = [row for row in prepared.manifest["current_truth"]
+                   if len(targets) == 1 and row["handle"] == handle_by_id[targets[0]]]
+        if len(offered) != 1 or target_version(offered[0]) != agent_review.reviewed_version:
+            raise KnowledgeTargetError("原知识有变动，请重新查看后再决定。")
     knowledge_items: list[dict[str, Any]] = []
     if disposition in _WRITING_DISPOSITIONS:
         if not candidate.canonical_title or not candidate.topic_path:
@@ -1149,6 +1157,7 @@ async def apply_separated_assimilation(
                 current = await store.get_entry(snapshot["id"], project_name=project_name)
                 if (current is None or current.statement != snapshot["statement"]
                         or current.title != snapshot["title"] or current.module_path != snapshot["topic_path"]
+                        or current.effective_project != point.get("knowledge_project", project_name)
                         or source_report_snapshot(current.source_report) != snapshot.get("source_report")):
                     raise ValueError("final knowledge scope target changed during preparation")
                 expected_targets.append(current)
@@ -1205,6 +1214,7 @@ async def apply_separated_assimilation(
             "candidate_id": candidate.id,
             "answer_status": status,
             "disposition": disposition,
+            **({"knowledge_project": point["knowledge_project"]} if point.get("knowledge_project") else {}),
             "canonical_truth_ids": truth_ids,
             "separated_knowledge_ids": truth_ids,
             "handoff_id": handoff_id,
@@ -1329,6 +1339,7 @@ def _validate_apply_points(
                 "topic_path": [],
                 "knowledge_items": knowledge_items,
                 "reason": reason,
+                **({"knowledge_project": point["knowledge_project"]} if point.get("knowledge_project") else {}),
                 **_meaning_fields(
                     judgment=judgment,
                     retained_conditions=[
@@ -1586,19 +1597,6 @@ def _unmatched_candidate_ids(
         if not terms or not any(terms & existing for existing in entry_terms):
             unmatched.append(candidate.id)
     return unmatched
-
-
-def target_version(snapshot: Mapping[str, Any]) -> str:
-    """Hash the offered title, statement, module and report authority."""
-
-    body = {
-        "title": snapshot.get("title"),
-        "statement": snapshot.get("statement"),
-        "topic_path": list(snapshot.get("topic_path") or []),
-        "source_report": snapshot.get("source_report"),
-    }
-    encoded = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def bind_final_scope_judgment(
@@ -1911,6 +1909,7 @@ def final_scope_payload(
     payload: dict[str, Any] = {
         "candidate_id": str(point["candidate_id"]),
         "disposition": disposition,
+        **({"knowledge_project": point["knowledge_project"]} if point.get("knowledge_project") else {}),
         "knowledge_items": items,
         "targets": bound_targets,
     }

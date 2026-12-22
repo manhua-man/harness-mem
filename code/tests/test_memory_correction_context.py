@@ -15,22 +15,23 @@ from harness_mem.mcp import tool_handlers
 from test_device_memory_flow import device as device, remember
 
 
-def test_correction_resolves_device_owner_and_raw_read_includes_current_evidence(device):
+def test_correction_resolves_device_owner_and_raw_read_includes_current_evidence(device, tmp_path):
     backend, write = device
     original = "Lantern club: keep original book titles; only use verified page numbers. Author naming is undecided."
     correction = "Book titles now use a translation followed by the original. Other requirements stay unchanged; author naming is still undecided."
     current = "Lantern club: use translated book titles followed by the original; only use verified page numbers. Author naming is undecided."
-    first = write("lantern-original", original)
+    roots = [tmp_path / "lantern"]
+    first = write("lantern-original", original, roots=roots)
     packet = tool_handlers.tool_prepare_session_distill(client="codex", scope="all", session_id="lantern-original")
     remember(backend, packet, original)
-    old, = tool_handlers.tool_search_memory(query="", project_name="global", scope="project")["memories"]
-    second = write("lantern-correction", correction)
+    old, = tool_handlers.tool_search_memory(query="", project_name="lantern", scope="project")["memories"]
+    second = write("lantern-correction", correction, roots=roots)
     originals = {path: path.read_bytes() for path in (first, second)}
 
     packet = tool_handlers.tool_prepare_session_distill(
         client="codex", session_id="lantern-correction", target_knowledge=[old],
     )
-    assert packet["success"] and packet["project_name"] == "global", packet
+    assert packet["success"] and packet["project_name"] == "lantern", packet
     saved = remember(backend, packet, current, disposition="replace", targets=[old],
                      conditions=["only use verified page numbers"],
                      undecided_state="Author naming is undecided.")

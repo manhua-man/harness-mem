@@ -262,12 +262,42 @@ def test_auto_complete_report_keeps_typed_author_period_and_final_conditions(tas
     semantic.ordered_ids.insert(0, "report")
     result = _discover(detail="auto")
     actual = next(row for row in result["memories"] if row["project_name"] == "delta")
-    assert actual["statement"] == report.readable_statement()
-    assert "助手记述" in actual["statement"] and report.period in actual["statement"]
-    assert "未独立核实" in actual["statement"]
-    assert actual["statement"].endswith(report.text)
+    assert actual["statement"] == report.text
+    assert actual["source"] == {"kind": "source_report", "speaker": "assistant",
+                                "period": report.period, "scope": "account_only"}
     assert entry.statement == report.render_statement()
     assert "隐私官签字且归档负责人确认" in actual["statement"]
+
+
+def test_long_report_preserves_distinct_source_revisions_and_invalidates_stale_cursor(task_search):
+    from harness_mem.core.schemas.source_report import SourceReport
+
+    entries, _, semantic, _ = task_search
+    report = SourceReport(
+        speaker="assistant", period="unknown", session_id="private-session",
+        source_id="private-source", source_revision="private-v1", exchange_indexes=[5, 1],
+        text="SQLite backup " + "完整条件。" * 600 + "最后必须重新核实。",
+    )
+    entries.clear()
+    for number, version in enumerate(("private-v1", "private-v1", "private-v2")):
+        account = report.model_copy(update={"source_revision": version})
+        entries.append(KnowledgeEntry(
+            id=str(number), project_name="alpha", module_path=["Recovery"], source_report=account,
+            title=account.render_title(), statement=account.render_statement(),
+        ))
+    semantic.ordered_ids[:] = [entry.id for entry in entries]
+    previews = _discover()["memories"]
+    assert len(previews) == 2 and all("statement" not in item and "preview" in item for item in previews)
+    assert all("private" not in str(item) and item["title"] == "Session report" for item in previews)
+    for preview, version in zip(previews, ("private-v1", "private-v2")):
+        opened, = _open(preview["read_cursor"])["memories"]
+        assert opened["statement"] == report.text
+        assert opened["source"] == {
+            **preview["source"], "session_id": "private-session", "source_id": "private-source",
+            "source_revision": version, "exchange_indexes": [1, 5],
+        }
+    entries[-1].source_report.source_revision = "private-v3"
+    assert _open(previews[-1]["read_cursor"])["status"] == "invalid"
 
 
 @pytest.mark.parametrize("internal_candidate_only", [False, True])

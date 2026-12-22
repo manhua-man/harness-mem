@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from harness_mem.adapters.codex_rollout import decode_rollout_bytes, rollout_files, rollout_stem
 from harness_mem.adapters.parser import (
     parse_codex_archive_jsonl_session,
     render_codex_conversation,
@@ -16,7 +17,7 @@ from harness_mem.adapters.parser import (
 from harness_mem.adapters.protocol import Issue, SessionRecord
 from harness_mem.adapters.scan_scheduler import normalize_source_root, sync_sessions_fairly
 from harness_mem.adapters.snapshot import TranscriptSyncResult, persist_session_snapshot
-from harness_mem.adapters.source_metadata import codex_session_origin
+from harness_mem.adapters.source_metadata import read_jsonl_metadata
 from harness_mem.core.schemas.observation import Observation
 from harness_mem.core.interfaces.memory_backend import MemoryBackend
 from harness_mem.transcript_chunking import source_uri_from_path
@@ -39,7 +40,7 @@ def _is_path_within(child: Path, parent: Path) -> bool:
 class CodexArchiveAdapter:
     """Adapter for ingesting legacy Codex rollout sessions.
 
-    Reads rollout-*.jsonl files from archived_sessions directory and
+    Reads plain and Zstandard-compressed rollouts from archived_sessions and
     converts them to high-fidelity Observations.
     """
 
@@ -80,14 +81,14 @@ class CodexArchiveAdapter:
             return []
 
         sessions: list[SessionRecord] = []
-        for session_file in self.archive_dir.glob("rollout-*.jsonl"):
+        for session_file in rollout_files(self.archive_dir):
             try:
                 stat_result = session_file.stat()
                 size_kb = stat_result.st_size / 1024
                 # For large archives, we don't count lines eagerly to save time
                 if cursor is not None and not self._is_newer_than_cursor(session_file, stat_result, cursor):
                     continue
-                header = self._read_session_header(session_file, issues=issues)
+                _, header = read_jsonl_metadata(session_file, client="codex")
                 cwd = str(header.get("cwd") or "")
                 if scope == "project" and project_root is not None:
                     if not cwd or not _is_path_within(Path(cwd), project_root):
@@ -95,7 +96,7 @@ class CodexArchiveAdapter:
                 sessions.append({
                     "path": session_file,
                     "name": session_file.name,
-                    "session_id": header.get("id") or session_file.stem.removeprefix("rollout-"),
+                    "session_id": header.get("id") or rollout_stem(session_file).removeprefix("rollout-"),
                     "size_kb": size_kb,
                     "size_bytes": stat_result.st_size,
                     "size": f"{size_kb:.1f}KB",
@@ -103,9 +104,7 @@ class CodexArchiveAdapter:
                     "mtime": datetime.fromtimestamp(stat_result.st_mtime, tz=timezone.utc),
                     "mtime_ns": stat_result.st_mtime_ns,
                     "cwd": cwd,
-                    "codex_session_origin": codex_session_origin([
-                        {"type": "session_meta", "payload": header},
-                    ]),
+                    "codex_session_origin": header["codex_session_origin"],
                 })
             except OSError as exc:
                 self._append_issue(
@@ -163,6 +162,8 @@ class CodexArchiveAdapter:
         meta: dict[str, Any],
         turns: list[dict[str, Any]],
     ) -> Observation:
+        if meta.get("native_session_id") not in (None, session_id):
+            raise ValueError("Codex header does not match the selected session")
         if not turns:
             raise ValueError(f"Codex archive session {session_id} contained no transcript turns")
         raw_content = render_codex_conversation(turns)
@@ -208,7 +209,7 @@ class CodexArchiveAdapter:
                 "CodexArchiveAdapter.sync_session requires an initialized backend"
             )
         native_bytes = session_path.read_bytes()
-        native_text = native_bytes.decode("utf-8", errors="replace")
+        native_text = decode_rollout_bytes(session_path, native_bytes).decode("utf-8-sig", errors="replace")
         meta, turns = self.parse_jsonl_session(
             session_path,
             issues=issues,
@@ -354,32 +355,6 @@ class CodexArchiveAdapter:
         if session_id:
             issue["session_id"] = session_id
         issues.append(issue)
-
-    def _read_session_header(self, session_path: Path, *, issues: list[Issue] | None = None) -> dict[str, Any]:
-        try:
-            with session_path.open("r", encoding="utf-8-sig", errors="replace") as handle:
-                for _ in range(12):
-                    line = handle.readline()
-                    if not line:
-                        break
-                    try:
-                        record = json.loads(line.strip())
-                    except json.JSONDecodeError:
-                        continue
-                    if record.get("type") != "session_meta":
-                        continue
-                    payload = record.get("payload")
-                    if isinstance(payload, dict):
-                        return payload
-        except OSError as exc:
-            self._append_issue(
-                issues,
-                level="warning",
-                code="session_header_read_failed",
-                message=f"Failed to read archive header {session_path}: {exc}",
-                path=session_path,
-            )
-        return {}
 
     async def _existing_session_ids(self, project_name: str | None) -> set[str]:
         if self.backend is None:

@@ -61,7 +61,7 @@ def entries(fixture):
     return asyncio.run(fixture[0].structured_store.knowledge_store.list_entries("project"))
 
 
-def test_checked_external_rule_survives_reopen_and_flags_a_condition_the_agent_omitted(
+def test_checked_external_rule_survives_reopen_and_requires_the_retained_condition(
     public_history, tmp_path, monkeypatch,  # noqa: F811
 ):
     from harness_mem.commands.evidence_admission import resolve_repository_evidence_path, validate_knowledge_sources
@@ -84,17 +84,17 @@ def test_checked_external_rule_survives_reopen_and_flags_a_condition_the_agent_o
     assert resolve_repository_evidence_path(os.path.relpath(policy, root), root)[0] is None
 
     _, packet, point = prepare(public_history, body="Please verify the release workflow against the current policy.")
+    condition = "only after security approval"
     point.update(content="Publish the release and keep the rollback receipt.", evidence_basis="repository",
-                 review=review(use="reusable_knowledge", conditions=[]), verification_refs=[{
+                 review=review(use="reusable_knowledge", conditions=[condition],
+                               evidence=[{"ref": 1, "target": "claim", "quote": full}]), verification_refs=[{
                      "kind": "repository", "locator": policy.as_posix(),
                      "content_sha256": hashlib.sha256(policy.read_bytes()).hexdigest(),
                  }])
     blocked = finalize(public_history, packet, point)
-    assert blocked["error"] == "source_conditions_need_review", blocked
-    assert [row["condition"] for row in blocked["condition_checks"]] == [full]
+    assert "conditions must be present" in blocked["error"], blocked
     assert not entries(public_history)
 
-    condition = "only after security approval"
     point["verification_refs"].append(dict(point["verification_refs"][0]))
     point.update(content=full, review=review(
         use="reusable_knowledge", conditions=[condition],

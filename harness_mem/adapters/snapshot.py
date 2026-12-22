@@ -11,8 +11,9 @@ from uuid import NAMESPACE_URL, uuid5
 from harness_mem.core.interfaces.memory_backend import MemoryBackend
 from harness_mem.core.schemas.observation import Observation
 from harness_mem.core.schemas.transcript import TranscriptSource
+from harness_mem.adapters import source_metadata
+from harness_mem.adapters.codex_rollout import decode_rollout_bytes
 from harness_mem.adapters.protocol import Issue
-from harness_mem.adapters.source_metadata import codex_origin_allows_user_statements, codex_session_origin
 from harness_mem.capture_policy import (
     decide_capture,
     redact_private_bytes,
@@ -117,10 +118,14 @@ def _native_codex_authored_texts(native: bytes) -> tuple[str, list[str], list[st
     scanned = scan_jsonl(text)
     if scanned.errors or not scanned.records:
         return None
+    try:
+        start = source_metadata.codex_history_start(scanned.records)
+    except ValueError:
+        return None
     actor_types = {"user": "user", "assistant": "assistant", "tool": "tool",
                    "user_message": "user", "agent_message": "assistant",
                    "function_call_output": "tool"}
-    for record in scanned.records:
+    for record in scanned.records[start:]:
         payload = record.get("payload", record)
         if not isinstance(payload, dict):
             return None
@@ -155,6 +160,7 @@ def _native_codex_authored_texts(native: bytes) -> tuple[str, list[str], list[st
                 match.group(1) in {"User", "Assistant"} for match in _ENTRY_RE.finditer(value)
             ):
                 return None
+    del scanned
     meta, turns = parse_codex_archive_jsonl_session(Path("frozen.jsonl"), content=text, issues=issues)
     if meta.get("invalid_json_lines") or any(issue.get("level") == "error" for issue in issues):
         return None
@@ -240,7 +246,15 @@ def _native_source_timestamp(native: bytes, client: str) -> str | None:
         return None
     if client == "hermes":
         return None
-    for record in scanned.records:
+    records = scanned.records
+    if client in {"codex", "codex-archive"}:
+        try:
+            start = source_metadata.codex_history_start(records)
+        except ValueError:
+            return None
+        if start:
+            records = [records[0], *records[start:]]
+    for record in records:
         payload = record.get("payload")
         values = ([payload.get("timestamp")] if record.get("type") == "session_meta" and isinstance(payload, dict) else [])
         values.append(record.get("timestamp"))
@@ -268,7 +282,7 @@ def _native_codex_origin(native: bytes) -> dict[str, str]:
     scanned = scan_jsonl(text)
     if scanned.errors:
         return {"kind": "declared_unknown"}
-    return codex_session_origin(scanned.records)
+    return source_metadata.codex_session_origin(scanned.records)
 
 
 async def persist_session_snapshot(
@@ -293,6 +307,7 @@ async def persist_session_snapshot(
     capture_config: MergedConfig | None = None,
     source_context_roots: list[str] | None = None,
     native_input_digest: str | None = None,
+    expected_codex_origin: dict[str, str] | None = None,
     cursor_cleanup_primary_sha256: str | None = None,
     cursor_cleanup_search_sha256: str | None = None,
     hermes_cleanup_sha256: str | None = None,
@@ -308,7 +323,8 @@ async def persist_session_snapshot(
     # guard before removing the native source.
     source_input = raw_bytes if raw_bytes is not None else source_text.encode("utf-8")
     native_input = native_input_bytes if native_input_bytes is not None else source_input
-    native_input_sha256 = sha256_bytes(native_input)
+    wire_digest = sha256_bytes(native_input)
+    native_input_sha256 = wire_digest
     if native_input_digest is not None:
         if (len(native_input_digest) != 64
                 or any(char not in "0123456789abcdef" for char in native_input_digest)):
@@ -316,8 +332,14 @@ async def persist_session_snapshot(
         if native_input_bytes is not None and native_input_digest != native_input_sha256:
             raise ValueError("native input bytes and digest differ")
         native_input_sha256 = native_input_digest
-    codex_origin = _native_codex_origin(native_input) if client in {"codex", "codex-archive"} else None
-    if codex_origin is not None:
+    codex_origin = None
+    if client in {"codex", "codex-archive"}:
+        # Prove authors and dates from decoded records, but keep the receipt
+        # and all cleanup guards bound to the host's exact on-disk bytes.
+        native_input = decode_rollout_bytes(Path(source_uri), native_input)
+        codex_origin = _native_codex_origin(native_input)
+        if expected_codex_origin is not None and codex_origin != expected_codex_origin:
+            raise ValueError("selected Codex native session origin changed before capture")
         observation.metadata["codex_session_origin"] = codex_origin
 
     # Legacy/import callers may preserve a no-longer-mounted project root in
@@ -436,7 +458,7 @@ async def persist_session_snapshot(
     if existing_source is not None and existing_source.source_revision == revision and codex_origin is not None:
         previous_origin = existing_source.metadata.get("codex_session_origin")
         if previous_origin != codex_origin and (
-            previous_origin is not None or not codex_origin_allows_user_statements(codex_origin)
+            previous_origin is not None or not source_metadata.codex_origin_allows_user_statements(codex_origin)
         ):
             # The captured prose hash alone cannot authorize rebinding its
             # immutable author category. Do not rewrite old revision metadata.
@@ -466,7 +488,7 @@ async def persist_session_snapshot(
                     original_source_text, source_text, native_assistants,
                     private_tags=config.capture_private_tags, speaker="assistant"),
                 "authored_rendering_sha256": normalized_digest,
-                "authored_source_report_native_sha256": sha256_bytes(native_input),
+                "authored_source_report_native_sha256": wire_digest,
             }
     source = TranscriptSource(
         id=source_id,
@@ -640,9 +662,6 @@ async def persist_inspected_session(
         if (sha256_bytes(native_input) != native.native_input_digest
                 or not _unchanged(_dependency_stamps(native))):
             raise ValueError("selected native source changed before authorship proof")
-        if (native.codex_session_origin is not None
-                and _native_codex_origin(native_input) != native.codex_session_origin):
-            raise ValueError("selected Codex native session origin changed before capture")
     observation.metadata["source_context_roots"] = native.project_roots or []
     return await persist_session_snapshot(
         backend, observation, project_name=project_name, project_root=project_root,
@@ -652,6 +671,7 @@ async def persist_inspected_session(
         source_text=native.text, raw_bytes=native.captured_bytes,
         native_input_bytes=native_input,
         native_input_digest=native.native_input_digest,
+        expected_codex_origin=native.codex_session_origin,
         cursor_cleanup_primary_sha256=native.cursor_cleanup_primary_sha256,
         cursor_cleanup_search_sha256=native.cursor_cleanup_search_sha256,
         hermes_cleanup_sha256=native.hermes_cleanup_sha256,

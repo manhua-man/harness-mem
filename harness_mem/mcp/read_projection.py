@@ -6,10 +6,10 @@ import base64
 import binascii
 import hashlib
 import json
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
 from harness_mem.core.schemas import KnowledgeEntry
-from harness_mem.core.schemas.source_report import readable_knowledge_statement
+from harness_mem.core.schemas.source_report import project_knowledge_content
 from harness_mem.mcp.response_budget import count_response_tokens, serialize_mcp_result
 
 
@@ -46,8 +46,10 @@ def project_memory_entries(
     *,
     include_project: bool = False,
     include_modules: bool = False,
+    source_kinds: Mapping[str, tuple[str, ...]] | None = None,
+    source_details: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return canonical memory prose without storage or audit metadata."""
+    """Return complete memory prose with its evidence type and optional report locator."""
 
     projected: list[dict[str, Any]] = []
     for entry in entries:
@@ -57,13 +59,18 @@ def project_memory_entries(
         ).strip()
         if not statement:
             continue
-        statement = readable_knowledge_statement(statement, getattr(entry, "source_report", None))
-        item: dict[str, Any] = {
-            "title": _title(entry, fallback="Project memory"),
-            "statement": statement,
-        }
+        item = project_knowledge_content(
+            entry.title if isinstance(entry, KnowledgeEntry) else _title(entry, fallback="Project memory"),
+            statement, getattr(entry, "source_report", None),
+            source_kinds=(source_kinds or {}).get(getattr(entry, "id", ""), ()),
+            knowledge_id=getattr(entry, "id", None),
+            source_details=source_details,
+        )
         if include_project:
-            item["project_name"] = _text(getattr(entry, "project_name", None))
+            item["project_name"] = (entry.effective_project if isinstance(entry, KnowledgeEntry)
+                                    else _text(getattr(entry, "project_name", None)))
+        if source_details and isinstance(entry, KnowledgeEntry) and entry.effective_project != entry.project_name:
+            item.setdefault("source", {})["project_name"] = entry.project_name
         if include_modules:
             item["module"] = list(getattr(entry, "module_path", ()) or ())
         projected.append(item)
@@ -127,7 +134,11 @@ def _reading_revision(entries: list[KnowledgeEntry]) -> str:
     return hashlib.sha256(
         json.dumps(
             [
-                [entry.id, entry.project_name, entry.title, entry.statement, entry.module_path]
+                [entry.id, entry.project_name, entry.title, entry.statement, entry.module_path,
+                 *([entry.knowledge_project] if entry.knowledge_project else []),
+                 *([entry.source_report.session_id, entry.source_report.source_id,
+                    entry.source_report.source_revision, entry.source_report.exchange_indexes]
+                   if entry.source_report is not None else [])]
                 for entry in entries
             ],
             ensure_ascii=False,
@@ -176,7 +187,7 @@ def _selected_cursor(entry: KnowledgeEntry, position: int, request_key: str, rev
                 request_key,
                 revision,
                 entry.id,
-                entry.project_name,
+                entry.effective_project,
                 _selected_memory_revision(entry),
             ],
             separators=(",", ":"),
@@ -193,6 +204,8 @@ def memory_candidate_projector(
     task_context: str | None = None,
     retrieval_binding: str | None = None,
     whole_if_cheaper: bool = False,
+    inline_short: bool = False,
+    source_kinds: Mapping[str, tuple[str, ...]] | None = None,
 ) -> Callable[[list[KnowledgeEntry], bool], list[dict[str, Any]]]:
     """Prepare bounded previews with exact, version-checked full-read cursors."""
     positions = {id(entry): position for position, entry in enumerate(entries)}
@@ -211,28 +224,27 @@ def memory_candidate_projector(
                 continue
             if position not in cursors:
                 cursors[position] = _selected_cursor(entry, position, request_key, revision)
-            item: dict[str, Any] = {
-                "title": entry.title,
-                "project_name": entry.project_name,
-                "read_cursor": cursors[position],
-            }
-            report = entry.source_report
-            body = report.text if report is not None else entry.statement
-            if report is not None:
-                item["source_speaker"] = report.speaker
-                item["source_period"] = report.period
+            complete, = project_memory_entries([entry], include_project=True, source_kinds=source_kinds)
+            item = {key: value for key, value in complete.items() if key != "statement"}
+            item["read_cursor"] = cursors[position]
+            body = complete["statement"]
             if not titles_only and len(body) > 1:
                 # Always show an explicitly incomplete preview. A selected item
                 # must be read in full before it is used or counted as read.
                 length = min(120, len(body) // 2)
-                item["preview"] = body[:length].rstrip() + "…"
+                if inline_short and len(body) > 240:
+                    from harness_mem.read_knowledge import passage_preview
+                    item["preview"] = passage_preview(query, body, length)
+                else:
+                    item["preview"] = body[:length].rstrip() + "…"
             if not titles_only:
-                if whole_if_cheaper:
-                    # Use the ordinary complete projection: typed report
-                    # attribution is preserved by its readable projection.
-                    complete = project_memory_entries([entry], include_project=True)[0]
-                    if reading_tokens(complete) < reading_tokens(item):
+                if inline_short:
+                    # A preview followed by a read sends its cursor twice.
+                    # Even before the second response, a whole fact may cost less.
+                    if reading_tokens(complete) <= reading_tokens(item) + reading_tokens(item["read_cursor"]):
                         item = complete
+                elif whole_if_cheaper and reading_tokens(complete) < reading_tokens(item):
+                    item = complete
                 normal_cards[position] = dict(item)
             result.append(item)
         return result
@@ -299,15 +311,18 @@ def select_memory_page(
         if selected_identity is not None:
             if detail != "full":
                 raise ValueError("Selected memory reading requires detail=full.")
+            entry = entries[position] if position < len(entries) else None
+            same_entry = entry is not None and (entry.id, entry.effective_project) == selected_identity[:2]
+            # A changed report locator invalidates both revisions. Tell the
+            # reader when the selected entry itself is the one that changed.
+            if same_entry and entry is not None and _selected_memory_revision(entry) != selected_identity[2]:
+                raise ValueError("Selected memory changed; search again before opening it.")
             if previous_revision != revision:
                 raise ValueError("Selected memory results changed; search again before opening it.")
-            if position >= len(entries):
+            if entry is None:
                 raise ValueError("Selected memory position is outside the current results.")
-            entry = entries[position]
-            if (entry.id, entry.project_name) != selected_identity[:2]:
+            if not same_entry:
                 raise ValueError("Selected memory identity changed; search again before opening it.")
-            if _selected_memory_revision(entry) != selected_identity[2]:
-                raise ValueError("Selected memory changed; search again before opening it.")
             offset = position
         elif previous_revision == revision:
             if position > len(entries):

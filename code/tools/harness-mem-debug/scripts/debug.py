@@ -229,30 +229,30 @@ def _sqlite_snapshots(
                         source_revision = payload.get("source_revision")
                         if source_id and source_revision:
                             rows = connection.execute(
-                                """
-                                SELECT data FROM transcript_chunks
-                                WHERE source_id = ? AND source_revision = ?
-                                ORDER BY chunk_index ASC
-                                """,
+                                "SELECT data FROM transcript_chunks "
+                                "WHERE source_id = ? AND source_revision = ? ORDER BY chunk_index",
                                 (source_id, source_revision),
-                            ).fetchall()
-                            for chunk_row in rows:
-                                chunk = json.loads(chunk_row["data"])
-                                if isinstance(chunk, dict):
-                                    sources.append(
-                                        {
-                                            "chunk_index": chunk.get("chunk_index"),
-                                            "content_sha256": chunk.get("content_sha256"),
-                                            "raw_content": chunk.get("raw_content", ""),
-                                        }
-                                    )
+                            )
+                            # Diagnostic exports may predate the full chunk schema.
+                            chunks = [json.loads(row["data"]) for row in rows]
+                            if any(isinstance(chunk, dict) and chunk.get("frozen_range") for chunk in chunks):
+                                from harness_mem.storage.transcript_store import TranscriptStore
+
+                                with closing(TranscriptStore(data_dir, read_only=True)) as ledger:
+                                    chunks = [c.to_dict() for c in ledger.list_chunks(
+                                        source_id, source_revision=source_revision,
+                                    )]
+                            sources.extend(
+                                {key: chunk[key] for key in ("chunk_index", "content_sha256", "raw_content")}
+                                for chunk in chunks
+                            )
                 if project_name:
                     row = connection.execute(
                         "SELECT COUNT(*) AS count FROM distill_jobs WHERE project_name = ?",
                         (project_name,),
                     ).fetchone()
                     item["project_job_count"] = int(row["count"]) if row else 0
-        except (sqlite3.DatabaseError, OSError, TypeError, ValueError) as exc:
+        except (sqlite3.DatabaseError, OSError, KeyError, TypeError, ValueError) as exc:
             item["read_error"] = type(exc).__name__
             gaps.append("transcript_ledger_unreadable")
         evidence.append(item)

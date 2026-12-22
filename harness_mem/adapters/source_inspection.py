@@ -14,9 +14,10 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from harness_mem.adapters import AdapterRegistry
+from harness_mem.adapters.codex_rollout import decode_rollout_bytes
 from harness_mem.adapters.parser import list_session_files
 from harness_mem.adapters.protocol import Issue, SessionRecord
-from harness_mem.adapters.source_metadata import structured_metadata_roots
+from harness_mem.adapters.source_metadata import codex_history_start, structured_metadata_roots
 from harness_mem.capture_policy import decide_capture, redact_private_bytes, redact_private_text
 from harness_mem.config.merge import MergedConfig
 from harness_mem.transcript_chunking import sha256_bytes, source_uri_from_path
@@ -164,6 +165,12 @@ def classify_records(records: list[dict[str, Any]], client: str) -> str:
     recognized = False
     interaction = False
     unknown = False
+    if client == "codex" and any(row.get("type") == "retained_context" for row in records):
+        from harness_mem.adapters.parser import codex_verified_answers
+        try:
+            interaction = bool(codex_verified_answers(records))
+        except ValueError:
+            return "unknown_format"
     for record in records:
         kind = str(record.get("type") or "")
         role = record.get("role")
@@ -190,7 +197,7 @@ def classify_records(records: list[dict[str, Any]], client: str) -> str:
             # queued or repeated prompt alone is not a conversation.
             recognized = True
         elif client == "codex" and kind in {
-            "session_meta", "turn_context", "world_state", "compacted",
+            "session_meta", "turn_context", "world_state", "compacted", "retained_context",
             "inter_agent_communication_metadata", "token_usage_record",
         }:
             recognized = True
@@ -229,6 +236,10 @@ def classify_records(records: list[dict[str, Any]], client: str) -> str:
 
 def structured_roots(records: list[dict[str, Any]], client: str) -> list[str]:
     roots: list[str] = []
+    if client == "codex":
+        start = codex_history_start(records)
+        if start:
+            records = [records[0], *records[start:]]
     for record in records:
         metadata = record
         if client == "codex":
@@ -258,11 +269,14 @@ def read_native_source(adapter: Any, client: str, record: SessionRecord, *, proj
     if client == "codex":
         from harness_mem.adapters.parser import parse_codex_archive_jsonl_session, render_codex_conversation
         raw = path.read_bytes()
-        native_text = raw.decode("utf-8-sig", errors="strict")
+        native_text = decode_rollout_bytes(path, raw).decode("utf-8-sig", errors="strict")
         records, error = _records(native_text, client)
         roots = structured_roots(records, client)
         readability = error or classify_records(records, client)
+        del records
         metadata, turns = parse_codex_archive_jsonl_session(path, content=native_text)
+        if metadata.get("native_session_id") not in (None, session_id):
+            raise ValueError("Codex header does not match the selected session")
         text = render_codex_conversation(turns)
         # Match the existing permitted conversation capture, not host-private
         # system/context records or hidden reasoning from the rollout file.

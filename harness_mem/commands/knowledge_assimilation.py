@@ -30,6 +30,7 @@ from harness_mem.core.schemas.source_report import (
     ReportTopicJudgment,
     SourceReport,
     bind_report_split,
+    project_knowledge_content,
     report_revision_allowed,
     report_preservation_mode,
     report_preservation_digest,
@@ -48,7 +49,7 @@ def normalize_knowledge_targets(values: Sequence[Mapping[str, Any]]) -> list[dic
     """Use the same title, statement and module fields as normal search."""
     targets: list[dict[str, Any]] = []
     for value in values:
-        if not isinstance(value, Mapping) or set(value) - {"title", "statement", "module", "project_name"}:
+        if not isinstance(value, Mapping) or set(value) - {"title", "statement", "module", "project_name", "source"}:
             raise KnowledgeTargetError("请用旧记忆的标题、内容和可选分类说明要改哪条。")
         target: dict[str, Any] = {}
         for key in ("title", "statement"):
@@ -58,6 +59,10 @@ def normalize_knowledge_targets(values: Sequence[Mapping[str, Any]]) -> list[dic
                 target[key] = " ".join(value[key].split())
         if not target:
             raise KnowledgeTargetError("请说明要修改的旧记忆标题或内容。")
+        if "source" in value:
+            if not isinstance(value["source"], Mapping) or not value["source"]:
+                raise KnowledgeTargetError("旧记忆的来源应使用搜索结果中的来源信息。")
+            target["source"] = dict(value["source"])
         if "module" in value:
             module = value["module"]
             if not isinstance(module, list) or any(not isinstance(part, str) or not part.strip() for part in module):
@@ -89,16 +94,35 @@ async def resolve_knowledge_targets(
         if len(ids) != len(set(ids)) or any(not value or value not in current_ids for value in ids):
             raise KnowledgeTargetError("要修改的旧记忆已不存在或不属于当前项目，原内容未改动。")
         return ids
+    kinds = (await store.source_kinds_by_entry(entries)
+             if any("source" in ref for ref in references) and any(not e.source_report for e in entries)
+             else {})
+
+    def matches_reference(entry: KnowledgeEntry, reference: Mapping[str, Any]) -> bool:
+        if "module" in reference and entry.module_path != reference["module"]:
+            return False
+        source = reference.get("source")
+        displayed = project_knowledge_content(
+            entry.title, entry.statement, entry.source_report, source_kinds=kinds.get(entry.id, ()),
+            knowledge_id=entry.id, source_details=source is not None and (
+                "source_revision" in source or "knowledge_id" in source or source.get("kind") == "repository"
+            ),
+        )
+        if source is not None and source != displayed.get("source"):
+            return False
+        for key in ("title", "statement"):
+            if key not in reference:
+                continue
+            choices = [getattr(entry, key), displayed[key]]
+            if key == "statement" and entry.source_report:
+                choices.append(readable_knowledge_statement(entry.statement, entry.source_report))
+            if not any(" ".join(choice.split()).casefold() == reference[key].casefold() for choice in choices):
+                return False
+        return True
+
     resolved: list[str] = []
     for reference in references:
-        matches = [entry for entry in entries if all(
-            reference[key].casefold() in {
-                " ".join(getattr(entry, key).split()).casefold(),
-                " ".join(readable_knowledge_statement(entry.statement, entry.source_report).split()).casefold()
-                if key == "statement" else " ".join(entry.title.split()).casefold(),
-            }
-            for key in ("title", "statement") if key in reference
-        ) and ("module" not in reference or entry.module_path == reference["module"])]
+        matches = [entry for entry in entries if matches_reference(entry, reference)]
         if not matches:
             raise KnowledgeTargetError("没有找到这条旧记忆，原内容未改动；请核对标题或内容。")
         if len(matches) != 1 or matches[0].id in resolved:
@@ -198,6 +222,8 @@ async def record_assimilation_result(
         loaded_targets.append(await store.get_entry(target_id, project_name=candidate.project_name))
     for target in loaded_targets:
         if target is not None and disposition in {"refine", "replace", "confirm"}:
+            if target.effective_project != point.get("knowledge_project", candidate.project_name):
+                raise ValueError("knowledge target belongs to a different knowledge owner")
             if (written_report is None) != (target.source_report is None):
                 raise ValueError("source-report and fact authority boundary cannot be crossed")
     if written_report is not None:
@@ -229,6 +255,7 @@ async def record_assimilation_result(
             entry = KnowledgeEntry(
                 id=_knowledge_item_id(candidate.project_name, item),
                 project_name=candidate.project_name,
+                knowledge_project=item.get("knowledge_project"),
                 title=item["title"],
                 statement=item["statement"],
                 source_report=(
@@ -432,10 +459,16 @@ def _knowledge_item_id(project_name: str, item: Mapping[str, Any]) -> str:
         identity += "\0" + "\0".join([
             report.session_id, report.source_id, report.speaker, report.period,
         ])
+    if item.get("knowledge_project"):
+        # Preserve existing IDs. Identical wording may belong to two owners
+        # even when their evidence comes from the same physical project.
+        return str(uuid5(NAMESPACE_URL, f"harness-mem:owned-knowledge:{item['knowledge_project']}\0{identity}"))
     return str(uuid5(NAMESPACE_URL, f"harness-mem:knowledge:{identity}"))
 
 
 def _legacy_knowledge_item_id(project_name: str, item: Mapping[str, Any]) -> str:
+    if item.get("knowledge_project"):
+        return _knowledge_item_id(project_name, item)
     identity = "\0".join([project_name, *item["topic_path"], item["title"], item["statement"]])
     return str(uuid5(NAMESPACE_URL, f"harness-mem:knowledge:{identity}"))
 
@@ -479,7 +512,7 @@ async def _verify_normal_search_after_truth_write(
     for entry in added_entries:
         results = await search_current_knowledge(
             backend,
-            project_name=project_name,
+            project_name=entry.effective_project,
             query=entry.statement,
             limit=100000,
             project_root=project_root,
@@ -491,7 +524,7 @@ async def _verify_normal_search_after_truth_write(
     for predecessor in predecessor_entries:
         results = await search_current_knowledge(
             backend,
-            project_name=project_name,
+            project_name=predecessor.effective_project,
             query=predecessor.statement,
             limit=100000,
             project_root=project_root,
@@ -536,6 +569,7 @@ async def _current_entries_match(
         current = await store.get_entry(expected.id, project_name=project_name)
         if current is None or (
             current.project_name != expected.project_name
+            or current.knowledge_project != expected.knowledge_project
             or current.module_path != expected.module_path
             or current.title != expected.title
             or current.statement != expected.statement
@@ -1131,7 +1165,7 @@ async def _reject_held_source_batch(
     and does not call this function.
     """
 
-    from harness_mem.commands.manual_distill import manual_job_guard, paused_batch_error
+    from harness_mem.commands.manual_distill import manual_job_guard
 
     evidence_items = await backend.structured_store.knowledge_store.list_evidence(candidate.id)
     seen: set[str] = set()
@@ -1143,10 +1177,8 @@ async def _reject_held_source_batch(
         job = backend.transcript_store.get_distill_job(job_id)
         if job is None:
             continue
-        held = paused_batch_error(backend, job)
-        if held is None and manual_job_guard(backend, job) == "manual_batch_stopped":
-            held = "manual_batch_stopped"
-        if held:
+        held = manual_job_guard(backend, job)
+        if held in {"batch_paused", "manual_batch_stopped"}:
             raise ValueError(
                 "paused or integrity-stopped source batch cannot write current knowledge: "
                 + held
@@ -1210,6 +1242,7 @@ def _require_new_write_final_judgment(
     payload: dict[str, Any] = {
         "disposition": point.get("disposition"),
         "candidate_id": candidate.id,
+        **({"knowledge_project": point["knowledge_project"]} if point.get("knowledge_project") else {}),
         "knowledge_items": knowledge_items,
         "targets": targets,
     }
@@ -1238,6 +1271,8 @@ def _require_new_write_final_judgment(
     if ("autonomous_final_scope_required" in evidence_codes
             and final_scope_proof(payload) in evidence_codes):
         return
+    if point.get("knowledge_project"):
+        raise ValueError("cross-project knowledge requires a matching reviewed owner and final scope proof")
     supplied = point.get("final_scope_judgment")
     if supplied is None:
         raise ValueError("new knowledge write requires a final semantic judgment")
@@ -1419,6 +1454,7 @@ async def recover_committed_assimilation(
             if isinstance(report, Mapping):
                 report = SourceReport.model_validate(report)
             if (entry.title != item["title"] or entry.statement != item["statement"]
+                    or entry.knowledge_project != item.get("knowledge_project")
                     or entry.module_path != item["topic_path"] or entry.source_report != report):
                 raise RuntimeError("committed knowledge result no longer matches its exact payload")
         for predecessor_id in point.get("matched_truth_ids") or []:
@@ -1496,6 +1532,7 @@ async def commit_shared_knowledge_change(
 
 def _knowledge_items(point: Mapping[str, Any]) -> list[dict[str, Any]]:
     supplied = list(point.get("knowledge_items") or [])
+    ownership = {"knowledge_project": point["knowledge_project"]} if point.get("knowledge_project") else {}
     if supplied:
         normalized: list[dict[str, Any]] = []
         for item in supplied:
@@ -1517,6 +1554,7 @@ def _knowledge_items(point: Mapping[str, Any]) -> list[dict[str, Any]]:
                 raise ValueError("review knowledge item has an invalid claim kind")
             normalized.append(
                 {
+                    **ownership,
                     "title": title,
                     "statement": statement,
                     "topic_path": topic_path,
@@ -1532,6 +1570,7 @@ def _knowledge_items(point: Mapping[str, Any]) -> list[dict[str, Any]]:
         raise ValueError("a knowledge-writing disposition requires an atomic item")
     return [
         {
+            **ownership,
             "title": title,
             "statement": statement,
             "topic_path": topic_path,

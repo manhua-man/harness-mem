@@ -312,18 +312,21 @@ def test_claude_manual_selection_proves_authors_among_host_records(tmp_path, mon
     agent = Distill(tmp_path / "data")
     row, = agent.sessions(project_root=str(root), clients=["claude-code"])["sessions"]
     assert row["ownership"] == "project" and agent.source(row)["success"]
-    packet = agent.prepare(sessions=[row], project_root=str(root))
-    assert packet["success"] and packet["source_revision"] == "sha256:" + digest
+    page = agent.open(sessions=[row], project_root=str(root))
+    assert page["success"]
+    job_id = page["page"].rsplit(":", 2)[1]
     with agent_backend(agent.data_dir) as backend:
+        job = backend.transcript_store.get_distill_job(job_id)
+        assert job.source_revision == "sha256:" + digest
         window, = _load_distill_exchange_windows(
-            backend, source_id=packet["source_id"], source_revision=packet["source_revision"], indexes=[1],
+            backend, source_id=job.source_id, source_revision=job.source_revision, indexes=[1],
         )
         for role, expected in (("user", "Keep the previous settings."), ("assistant", "The settings were retained.")):
             ref = EvidenceRef(kind="source_report", role=role, exchange_index=1, content_sha256=window["content_sha256"])
             assert source_report_speaker_excerpt(backend, project_name=root.name,
-                job_id=packet["distill_job_id"], ref=ref) == expected
+                job_id=job_id, ref=ref) == expected
             assert source_report_speaker_excerpt(backend, project_name=root.name,
-                job_id=packet["distill_job_id"], ref=ref.model_copy(update={"content_sha256": "0" * 64})) is None
+                job_id=job_id, ref=ref.model_copy(update={"content_sha256": "0" * 64})) is None
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError, UnicodeDecodeError])

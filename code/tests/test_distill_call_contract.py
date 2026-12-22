@@ -6,115 +6,12 @@ from copy import deepcopy
 import hashlib
 import json
 from types import SimpleNamespace
-from typing import get_args
 from unittest.mock import AsyncMock
 
 import pytest
 
-from harness_mem.core.schemas import EvidenceRef
-from harness_mem.core.schemas.assimilation import AssimilationDisposition
-from harness_mem.core.schemas.evidence import EvidenceBasis, VerificationOutcome
-from harness_mem.core.schemas.session_distill import SessionSemanticReview
 from harness_mem.mcp import distill_handlers, tool_handlers
 from test_device_memory_flow import device as device
-
-
-def test_contract_uses_canonical_required_fields_and_six_enum_sets():
-    contract = distill_handlers._finalize_call_contract("selected-job")
-    assert contract["method"] == "finish"
-    assert set(contract["required_fields"]["arguments"]) == set(contract["args_template"])
-    review_fields = SessionSemanticReview.model_fields
-    assert contract["required_fields"]["semantic_review"] == [
-        name for name, field in review_fields.items() if field.is_required()
-    ]
-    assert contract["allowed_values"] == {
-        "evidence_basis": list(get_args(EvidenceBasis)),
-        "verification_outcome": list(get_args(VerificationOutcome)),
-        "assimilation_disposition": list(get_args(AssimilationDisposition)),
-        **{name: list(get_args(review_fields[name].annotation)) for name in (
-            "last_turn_status", "evidence_status", "promotion_decision",
-        )},
-    }
-
-
-def test_mutating_template_does_not_change_other_requests():
-    first = distill_handlers._finalize_call_contract("job")
-    second = distill_handlers._finalize_call_contract("job")
-    first["allowed_values"]["verification_outcome"].clear()
-    first["required_fields"]["arguments"].clear()
-    first["args_template"]["memory_points"][0]["verification_refs"][0]["role"] = "tool"
-    first["target_knowledge_example"][0]["statement"] = "changed"
-    assert first["targeted_point_fragment"]["memory_points"][0]["target_knowledge"][0]["statement"] != "changed"
-    first["targeted_point_fragment"]["memory_points"][0]["target_knowledge"][0]["title"] = "changed fragment"
-    assert second == distill_handlers._finalize_call_contract("job")
-
-
-def test_strict_json_template_keeps_two_optional_independent_typed_points():
-    job = "source-bound-job"
-    contract = distill_handlers._finalize_call_contract(job)
-    template = json.loads(json.dumps(contract["args_template"], allow_nan=False))
-    assert template["job_id"] == job and "project_name" not in template
-    assert set(contract["required_fields"]["arguments"]) <= template.keys()
-    assert len(template["memory_points"]) == 2
-    assert contract["template_only"] is True
-    assert "Neither is required to exist" in " ".join(contract["instructions"])
-    assert "keep only relevant durable points" in " ".join(contract["instructions"])
-    for point, basis, role in zip(
-        template["memory_points"], ("user_statement", "source_report"), ("user", "assistant"),
-    ):
-        assert set(contract["required_fields"]["memory_point"]) <= point.keys()
-        assert point["evidence_basis"] == basis
-        assert point["verification_outcome"] == "verified"
-        assert point["assimilation_disposition"] == "add"
-        assert point["content"].startswith("<") and point["content"].endswith(">")
-        assert isinstance(point["topic_path"], list)
-        ref, = point["verification_refs"]
-        assert set(ref) == {"kind", "exchange_index", "content_sha256", "role"}
-        assert ref["kind"] == basis and ref["role"] == role
-        assert ref["exchange_index"].startswith("<Integer exchange_index")
-        assert ref["content_sha256"].startswith("<Exact content_sha256")
-        # The placeholders are not fabricated source identities. Once replaced
-        # with checked window metadata, their four-field shape is canonical.
-        checked = {**ref, "exchange_index": 7, "content_sha256": hashlib.sha256(b"source window").hexdigest()}
-        assert EvidenceRef.model_validate(checked).role == role
-    review = template["semantic_review"]
-    assert set(contract["required_fields"]["semantic_review"]) <= review.keys()
-    assert "session_summary" in review
-    for name in ("last_turn_status", "evidence_status", "promotion_decision"):
-        assert review[name] == f"<Choose from allowed_values.{name}>"
-        review[name] = contract["allowed_values"][name][0]
-    SessionSemanticReview.model_validate(review)
-    target, = contract["target_knowledge_example"]
-    assert set(target) == {"title", "statement", "project_name"}
-    assert all(value.startswith("<") for value in target.values())
-    assert "module only when present on the selected row" in " ".join(contract["instructions"])
-
-
-@pytest.mark.parametrize("disposition", ["confirm", "refine", "replace"])
-def test_target_fragment_places_selected_rows_inside_each_affected_point(disposition):
-    contract = distill_handlers._finalize_call_contract("prepared-job")
-    assert contract["target_knowledge_path"] == "memory_points[i].target_knowledge"
-    fragment = json.loads(json.dumps(contract["targeted_point_fragment"], allow_nan=False))
-    assert set(fragment) == {"memory_points"}
-    point_fragment, = fragment["memory_points"]
-    assert set(point_fragment) == {"assimilation_disposition", "target_knowledge"}
-    assert point_fragment["target_knowledge"] == contract["target_knowledge_example"]
-    assert disposition in contract["allowed_values"]["assimilation_disposition"]
-    selected_old_row = {
-        "title": "Complete selected old title", "statement": "Entire selected old statement.",
-        "project_name": "prepared-owner", "module": ["Returned original module"],
-    }
-    point = {**deepcopy(contract["args_template"]["memory_points"][0]),
-             **point_fragment, "assimilation_disposition": disposition,
-             "target_knowledge": [deepcopy(selected_old_row)]}
-    arguments = {**deepcopy(contract["args_template"]), "memory_points": [point]}
-    assert "target_knowledge" not in arguments
-    assert arguments["memory_points"][0]["target_knowledge"] == [selected_old_row]
-    assert "project_name" not in point  # Point ownership still comes from its prepared job.
-    assert all("target_knowledge" not in sample for sample in contract["args_template"]["memory_points"])
-    instructions = " ".join(contract["instructions"])
-    assert "Add points omit target_knowledge" in instructions
-    assert "never at the top level of finish" in instructions
 
 
 @pytest.fixture
@@ -134,11 +31,11 @@ def compact_source(monkeypatch):
     }
 
 
-def test_only_full_source_ready_prepare_attaches_contract(compact_source):
+def test_full_source_keeps_evidence_without_template(compact_source):
     original = deepcopy(compact_source)
     result = distill_handlers._compact_prepare_result(compact_source)
     assert result["project_name"] == "p"
-    assert result["finalize_contract"]["args_template"]["job_id"] == "job"
+    assert "finalize_contract" not in result
     assert result["semantic_evidence"]["content"].endswith("SOURCE-TAIL")
     assert result["semantic_evidence"]["content_sha256"] == hashlib.sha256(
         result["semantic_evidence"]["content"].encode(),
@@ -159,7 +56,7 @@ def test_only_full_source_ready_prepare_attaches_contract(compact_source):
 ])
 def test_not_ready_results_never_retain_a_stale_contract(compact_source, changes):
     result = distill_handlers._compact_prepare_result({
-        **compact_source, "finalize_contract": {"stale": True}, **changes,
+        **compact_source, **changes,
     })
     assert "finalize_contract" not in result
 
@@ -170,7 +67,7 @@ def test_discovery_and_outer_context_failure_have_no_contract():
 
     @distill_handlers._with_complete_response_budget
     def failed_prepare():
-        return {"success": False, "error": "current context unavailable", "finalize_contract": {"stale": True}}
+        return {"success": False, "error": "current context unavailable"}
 
     assert failed_prepare() == {"success": False, "error": "current context unavailable"}
 
@@ -212,13 +109,8 @@ def test_prepare_contract_preserves_sources_context_and_leaves_knowledge_candida
     full.update(current_knowledge=context, continuation={"cursor": "unchanged"})
     before = deepcopy(full)
     packet = distill_handlers._compact_prepare_result(full)
-    template = packet["finalize_contract"]["args_template"]
-    assert "project_name" not in template and packet["project_name"] == "global"
-    assert template["job_id"] == packet["distill_job_id"]
+    assert "finalize_contract" not in packet
     assert packet["current_knowledge"] == context
-    target_example = packet["finalize_contract"]["targeted_point_fragment"]["memory_points"][0]["target_knowledge"]
-    assert all(value.startswith("<") for value in target_example[0].values())
-    assert target_example != context  # Context never selects an old row automatically.
     assert packet["continuation"] == full["continuation"]
     for window in packet["semantic_decision_exchanges"]:
         assert hashlib.sha256(window["content"].encode()).hexdigest() == window["content_sha256"]

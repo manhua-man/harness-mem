@@ -129,7 +129,9 @@ def test_hm_native_file_cleanup_and_readback(tmp_path, monkeypatch, client, case
     try:
         monkeypatch.setattr(tool_handlers, "_backend_provider", lambda: reopened)
         found = tool_handlers.tool_search_memory(query=title, scope="project", project_name="project", detail="full")
-        assert found["memories"] == [{"title": title, "statement": statement}]
+        assert found["memories"] == [{
+            "title": title, "statement": statement, "source": {"kind": "repository"},
+        }]
         assert note.read_bytes() == note_bytes
         assert reopened.structured_store.list_record_payloads("task_handoffs", strict=True) == handoffs
         inspected = tool_handlers.tool_inspect_sessions(**scope, batch_id=batch_id)

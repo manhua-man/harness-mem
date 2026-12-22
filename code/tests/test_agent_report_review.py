@@ -100,8 +100,9 @@ def test_concise_report_review_preserves_account_and_conditions_after_reopen(tmp
         assert all(entry.statement == entry.source_report.render_statement() for entry in old)
         target_response = handlers.tool_search_memory(query=TITLE, scope="all")
         targets = [row for row in target_response["memories"] if row["title"] == TITLE]
-        assert {row["statement"] for row in targets} == {entry.source_report.readable_statement() for entry in old}, target_response
-        assert all(PERIOD in row["statement"] and "not independently established" in row["statement"] for row in targets)
+        assert {row["statement"] for row in targets} == {entry.source_report.text for entry in old}, target_response
+        account = {"kind": "source_report", "speaker": "assistant", "period": PERIOD, "scope": "account_only"}
+        assert all(row["source"] == account for row in targets)
         assert all(row["project_name"] == "demo" for row in targets)
 
         if damage == "other_account":
@@ -133,9 +134,9 @@ def test_concise_report_review_preserves_account_and_conditions_after_reopen(tmp
             )
             assert successor.statement == report.render_statement()
             assert final["knowledge_changes"] == [{"change": "replaced", "module": ["Reports"],
-                "title": TITLE, "statement": report.readable_statement()}]
+                "title": TITLE, "statement": report.text, "source": account}]
         expected = {entry.id: entry.to_dict() for entry in entries}
-        statements = {entry.source_report.readable_statement() for entry in entries}
+        statements = {entry.source_report.text for entry in entries}
     finally:
         asyncio.run(backend.close())
     fresh = LocalMemoryBackend(tmp_path / "data")

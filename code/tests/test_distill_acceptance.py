@@ -670,6 +670,7 @@ def test_b1_f2_user_preference_promotes_once_and_is_retrievable(tmp_path: Path) 
             {
                 "title": "Keep distillation efficient",
                 "project_name": "acceptance",
+                "source": {"kind": "user_statement", "speaker": "user"},
                 "statement": (
                     "Use less time and fewer tokens without reducing distill result "
                     "quality."

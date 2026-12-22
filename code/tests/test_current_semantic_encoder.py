@@ -228,3 +228,15 @@ def test_model_shape_rejection_is_unavailable(tmp_path, monkeypatch):
     (path / "tokenizer_config.json").write_text(json.dumps({"tokenizer_class": "BertTokenizer"}), encoding="utf-8")
     result = _discover()
     assert result.status == "unavailable" and not semantic._ENCODERS
+
+
+def test_optional_candidate_scores_are_call_local_and_follow_admission(tmp_path, monkeypatch):
+    _fake(tmp_path, monkeypatch)
+    scores = {}
+    hit = _discover(query="apple", task_context="", minimum_score=0.5, candidate_scores=scores)
+    assert hit.ordered_ids == ["apple"]
+    assert scores == {"apple": 1.0}
+    other = _discover(query="orange", task_context="", minimum_score=0.5)
+    assert other.ordered_ids == ["orange"]
+    assert scores == {"apple": 1.0}
+    assert "candidate_scores" not in vars(hit)

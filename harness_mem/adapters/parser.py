@@ -21,8 +21,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from harness_mem.adapters.codex_rollout import read_rollout_bytes, rollout_stem
 from harness_mem.adapters.protocol import SessionRecord
-from harness_mem.adapters.source_metadata import codex_session_origin
+from harness_mem.adapters.source_metadata import codex_history_start, codex_session_origin
 from harness_mem.rust_core import scan_jsonl
 
 # ---------------------------------------------------------------------------
@@ -747,6 +748,105 @@ def sanitize_archived_user_text(text: str) -> str:
     return cleaned
 
 
+def _delegated_request(payload: dict[str, Any], recipient: str | None) -> str:
+    """Keep only an incoming agent's public task, never its encrypted context."""
+    author = payload.get("author")
+    content = payload.get("content")
+    if (not isinstance(recipient, str) or not recipient or payload.get("recipient") != recipient
+            or not isinstance(author, str)
+            or not author or author == recipient or not isinstance(content, list)):
+        return ""
+    text = extract_archived_text([
+        part for part in content if isinstance(part, dict) and part.get("type") == "input_text"
+    ])
+    return text if text.startswith(("Message Type: NEW_TASK", "Message Type: MESSAGE")) else ""
+
+
+def codex_verified_answers(records: list[dict[str, Any]]) -> dict[int, list[tuple[str, str]]]:
+    """Bind retained answers to local question calls, never to arbitrary tool text.
+
+    Only the host's verified answer belongs to the user. Recover the actual
+    question from the assistant's call, excluding recommendation descriptions.
+    """
+    retained = [row.get("payload") for row in records if row.get("type") == "retained_context"]
+    if not retained:
+        return {}
+    requested = {item["call_id"] for item in retained
+                 if isinstance(item, dict) and isinstance(item.get("call_id"), str)}
+    start = codex_history_start(records)
+    calls: dict[str, tuple[str, str]] = {}
+    outputs: dict[str, str] = {}
+    seen: dict[str, dict] = {}
+    answers: dict[int, list[tuple[str, str]]] = {}
+    active = ""
+    for index, row in enumerate(records[start:], start):
+        payload = row.get("payload")
+        kind = row.get("type")
+        if not isinstance(payload, dict):
+            if kind == "retained_context":
+                raise ValueError("invalid retained context")
+            continue
+        call = payload.get("call_id")
+        event = payload.get("type")
+        if kind == "turn_context" or (kind == "event_msg" and event == "task_started"):
+            active = payload.get("turn_id") or ""
+        if (kind == "response_item" and isinstance(call, str) and call in requested
+                and event in ("function_call", "function_call_output")):
+            if "role" in row or "role" in payload or payload.get("turn_id", active) != active:
+                raise ValueError("conflicting input call context")
+            if event == "function_call":
+                if call in calls or payload.get("name") != "request_user_input":
+                    raise ValueError("ambiguous input call")
+                calls[call] = (active, payload.get("arguments"))
+            else:
+                if call not in calls or call in outputs or active != calls[call][0]:
+                    raise ValueError("ambiguous input output")
+                outputs[call] = payload.get("output")
+            continue
+        if kind != "retained_context":
+            continue
+        questions = payload.get("questions")
+        if (event != "verified_answer" or set(row) - {"timestamp", "ordinal", "type", "payload"}
+                or set(payload) != {"type", "call_id", "turn_id", "questions", "acceptance_order"}
+                or not isinstance(call, str) or not call.strip() or call not in calls
+                or not isinstance(active, str) or not active.strip()
+                or active != payload["turn_id"] or active != calls[call][0]
+                or type(payload["acceptance_order"]) is not int or payload["acceptance_order"] < 0
+                or not isinstance(questions, list) or not questions):
+            raise ValueError("unverified retained answer")
+        if call in seen:
+            if seen[call] != payload:
+                raise ValueError("conflicting retained answers")
+            continue
+        seen[call] = payload
+        answers[index] = []
+
+    for index, pairs in answers.items():
+        payload = records[index]["payload"]
+        call = payload["call_id"]
+        try:
+            asked = json.loads(calls[call][1])["questions"]
+            returned = json.loads(outputs[call])["answers"]
+            if (not isinstance(asked, list) or not isinstance(returned, dict)
+                    or len(asked) != len(payload["questions"]) or len(asked) != len(returned)
+                    or {q["id"] for q in asked} != set(returned)):
+                raise ValueError("incomplete input response")
+            for q, item in zip(asked, payload["questions"]):
+                question, answer = q["question"], item["answer"]
+                if (set(item) != {"question", "answer"}
+                        or not all(isinstance(s, str) and s.strip() for s in (question, item["question"], answer))
+                        or not (item["question"] == question or item["question"].startswith(question + "\n"))
+                        or returned[q["id"]]["answers"] != [answer]
+                        or sanitize_archived_user_text(answer) != answer.strip()
+                        or any(re.search(r"(?:^|\n)\s*(?:User|Assistant|Tool): ", text)
+                               for text in (question, answer))):
+                    raise ValueError("invalid retained answer content")
+                pairs.append((question.strip(), answer.strip()))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("invalid retained answer binding") from exc
+    return answers
+
+
 def parse_codex_archive_jsonl_session(
     session_path: Path,
     *,
@@ -755,7 +855,8 @@ def parse_codex_archive_jsonl_session(
 ) -> tuple[dict[str, Any], list[Turn]]:
     """Parse a Codex ``rollout-*.jsonl`` archive into metadata and turns."""
     session_meta: dict[str, Any] = {
-        "session_id": session_path.stem,
+        "session_id": rollout_stem(session_path),
+        "native_session_id": None,
         "cwd": "",
         "start_timestamp": "",
         "last_timestamp": "",
@@ -789,21 +890,55 @@ def parse_codex_archive_jsonl_session(
         raw_content = (
             content
             if content is not None
-            else session_path.read_text(encoding="utf-8", errors="replace")
+            else read_rollout_bytes(session_path).decode("utf-8-sig", errors="replace")
         )
         archive_scan = scan_jsonl(raw_content)
         session_meta["invalid_json_lines"] = len(archive_scan.errors)
-        session_meta["codex_session_origin"] = codex_session_origin(archive_scan.records)
-        for record in archive_scan.records:
+        records = archive_scan.records
+        header = next((r.get("payload") for r in records if r.get("type") == "session_meta"), None)
+        if isinstance(header, dict):
+            native_id = header.get("id")
+            if isinstance(native_id, str) and native_id.strip():
+                session_meta["native_session_id"] = native_id
+                session_meta["session_id"] = native_id
+            session_meta["cwd"] = header.get("cwd") or ""
+            session_meta["start_timestamp"] = header.get("timestamp") or ""
+        try:
+            start = codex_history_start(records)
+        except ValueError as exc:
+            session_meta["codex_session_origin"] = {"kind": "declared_unknown"}
+            _append_issue(issues, level="error", code=str(exc),
+                          message="Cannot prove Codex thread history boundary", path=session_path)
+            return session_meta, []
+        origin = codex_session_origin(records)
+        session_meta["codex_session_origin"] = origin
+        try:
+            answers = codex_verified_answers(records)
+        except ValueError:
+            _append_issue(issues, level="error", code="invalid_retained_answer",
+                          message="Cannot verify Codex answer origin", path=session_path)
+            return session_meta, []
+        recipient = (header.get("agent_path") if isinstance(header, dict)
+                     and origin["kind"] == "delegated" else None)
+        for index, record in enumerate(records[start:], start):
             top_level_type = record.get("type")
             payload = record.get("payload")
             if not isinstance(payload, dict):
                 continue
 
             if top_level_type == "session_meta":
-                session_meta["session_id"] = payload.get("id") or session_meta["session_id"]
-                session_meta["cwd"] = payload.get("cwd") or session_meta["cwd"]
-                session_meta["start_timestamp"] = payload.get("timestamp") or session_meta["start_timestamp"]
+                continue
+            if top_level_type == "retained_context":
+                # A single native turn can include several question/answer
+                # exchanges. Subsequent events still refer to its original ID.
+                turn_id = payload["turn_id"]
+                for question, answer in answers.get(index, []):
+                    previous = _ensure_turn(turn_id)
+                    previous["assistant"].append(question)
+                    reply = _ensure_turn(None, boundary=True)
+                    reply["timestamp"] = previous["timestamp"]
+                    reply["user"] = answer
+                    turn_lookup[turn_id] = reply
                 continue
 
             role_values = [record.get("role"), payload.get("role")]
@@ -837,7 +972,12 @@ def parse_codex_archive_jsonl_session(
                 continue
 
             turn_id = payload.get("turn_id")
-            is_user = (top_level_type == "event_msg" and payload.get("type") == "user_message"
+            # New Desktop subagents receive a structured agent message instead
+            # of a user turn. Keep its label and the native delegated origin.
+            # Evidence admission never treats delegated prompts as human policy.
+            incoming = (top_level_type == "response_item" and payload.get("type") == "agent_message"
+                        and origin["kind"] == "delegated")
+            is_user = (incoming or top_level_type == "event_msg" and payload.get("type") == "user_message"
                        or top_level_type == "response_item" and payload.get("type") == "message"
                        and payload.get("role") == "user")
             # An excluded host-authored user message must also start a new
@@ -866,7 +1006,9 @@ def parse_codex_archive_jsonl_session(
 
             if top_level_type == "response_item":
                 item_type = payload.get("type")
-                if item_type == "message":
+                if incoming and not declared_roles:
+                    turn["user"] = _delegated_request(payload, recipient)
+                elif item_type == "message":
                     role = payload.get("role")
                     text = extract_archived_text(payload.get("content"))
                     if role == "user":

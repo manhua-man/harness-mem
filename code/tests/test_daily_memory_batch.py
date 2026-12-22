@@ -39,11 +39,11 @@ def finish(packet, points, **updates):
     )
 
 
-def test_prepare_plus_finish_preserves_suggestion_identity_and_correction_state(device):
+def test_prepare_plus_finish_preserves_suggestion_identity_and_correction_state(device, tmp_path):
     backend, write = device
     original = "For Iris club, use simplified Chinese and original book titles; verify pages first."
     suggestion = "For Iris club, I suggest transliterating author names; this is only my suggestion."
-    native = write("iris-first", original)
+    native = write("iris-first", original, roots=[tmp_path])
     records = [json.loads(line) for line in native.read_text().splitlines()]
     records[-1]["payload"]["content"][0]["text"] = suggestion
     native.write_text("\n".join(json.dumps(row) for row in records) + "\n", encoding="utf-8")
@@ -66,11 +66,13 @@ def test_prepare_plus_finish_preserves_suggestion_identity_and_correction_state(
     assert changed_replay["success"] is False and "differs" in changed_replay["error"]
     rows = tool_handlers.tool_search_memory(query="Iris club")["memories"]
     assert len(rows) == 2
-    assert any("Assistant account" in row["statement"] and "not independently established" in row["statement"]
-               and row["statement"].endswith(suggestion) for row in rows)
+    assert any(row["source"]["speaker"] == "assistant" and row["source"]["scope"] == "account_only"
+               and row["statement"] == suggestion for row in rows)
+    assert any(row["source"] == {"kind": "user_statement", "speaker": "user"}
+               and row["statement"] == original for row in rows)
 
     corrected = "For Iris club, use Chinese book titles with original on first use; other rules stay. Author names are undecided."
-    write("iris-corrected", corrected)
+    write("iris-corrected", corrected, roots=[tmp_path])
     packet = tool_handlers.tool_prepare_session_distill(
         client="codex", scope="all", session_id="iris-corrected", include_current=True,
     )
@@ -86,7 +88,7 @@ def test_prepare_plus_finish_preserves_suggestion_identity_and_correction_state(
     ], unfinished_work=[work_item])
     assert saved["success"] and saved["readback_verified"], saved
     assert saved["organization_status"] == "completed" and saved["unfinished_work"] == [], saved
-    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries(packet["project_name"]))
     assert len(rows) == 3 and any(row.source_report for row in rows)
     assert all(row.statement != original for row in rows)
     assert any(row.statement == state for row in rows)
@@ -113,7 +115,7 @@ def test_source_context_is_global_context_without_owner_binding(device, monkeypa
     backend, write = device
     write("context-owners", "For Iris club, retain original titles.")
     calls = []
-    async def lookup(unused_backend, *, project_name, query, source_context):
+    async def lookup(unused_backend, *, project_name, query, source_context, limit, source_kinds):
         assert source_context is True
         calls.append((project_name, query))
         return [SimpleNamespace(statement="Full old rule", canonical_title="Titles",
@@ -126,7 +128,8 @@ def test_source_context_is_global_context_without_owner_binding(device, monkeypa
     assert "For Iris club, retain original titles." in calls[0][1]
     assert {row["project_name"] for row in result["current_knowledge"]} == {"one", "two"}
     job = backend.transcript_store.get_distill_job(result["distill_job_id"])
-    assert job.project_name == result["project_name"] == "global" and not job.output_candidate_ids
+    assert job.project_name == result["project_name"] and job.project_name.startswith("unassigned-")
+    assert not job.output_candidate_ids
 
 
 def test_source_context_explicit_project_is_strict(device, monkeypatch):
@@ -136,7 +139,7 @@ def test_source_context_explicit_project_is_strict(device, monkeypatch):
         client="codex", scope="all", session_id="context-project",
     )
     calls = []
-    async def lookup(unused_backend, *, project_name, query, source_context):
+    async def lookup(unused_backend, *, project_name, query, source_context, limit, source_kinds):
         assert source_context is True
         calls.append(project_name)
         return []
@@ -183,7 +186,7 @@ def test_invalid_batch_never_writes_truth(device, bad_point):
     packet = tool_handlers.tool_prepare_session_distill(client="codex", scope="all", session_id="invalid-batch")
     result = finish(packet, [point(packet, text), point(packet, text, **bad_point)])
     assert result["success"] is False
-    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
 
 
 def test_stale_digest_batch_cannot_promote_or_hide_work(device):
@@ -195,7 +198,7 @@ def test_stale_digest_batch_cannot_promote_or_hide_work(device):
     p["verification_refs"][0]["content_sha256"] = "0" * 64
     result = finish(packet, [p], unfinished_work=[text])
     assert not result.get("readback_verified"), result
-    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
 
 
 def test_prepare_query_rejects_empty_or_unselected_source(device):
@@ -225,27 +228,27 @@ def test_source_report_locator_is_rejected_before_staging_and_same_job_can_retry
     assert failed["success"] is False and "No candidates were staged" in failed["error"], failed
     job = backend.transcript_store.get_distill_job(packet["distill_job_id"])
     assert job.status == "reviewing" and job.output_candidate_ids == []
-    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
     correct_report = point(packet, assistant, basis="source_report", role="assistant")
     saved = finish(packet, [point(packet, user), correct_report])
     assert saved["success"] and saved["readback_verified"], saved
     assert saved["organization_status"] == "completed" and saved["unfinished_work"] == []
-    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries(packet["project_name"]))
     assert len(rows) == 2 and sum(bool(row.source_report) for row in rows) == 1
 
 
 @pytest.mark.parametrize("shape", ["object", "content_alias"])
-def test_wrong_target_shape_never_stages_earlier_points_and_can_retry_same_job(device, shape):
+def test_wrong_target_shape_never_stages_earlier_points_and_can_retry_same_job(device, shape, tmp_path):
     backend, write = device
     original = "For Iris club, retain original book titles."
-    write("target-shape-initial", original)
+    write("target-shape-initial", original, roots=[tmp_path])
     first = tool_handlers.tool_prepare_session_distill(
         client="codex", scope="all", session_id="target-shape-initial",
     )
     assert finish(first, [point(first, original)])["success"]
     old = tool_handlers.tool_search_memory(query="Iris club")["memories"][0]
     corrected = "For Iris club, use translated titles with original on first use."
-    write("target-shape-correction", corrected)
+    write("target-shape-correction", corrected, roots=[tmp_path])
     packet = tool_handlers.tool_prepare_session_distill(
         client="codex", scope="all", session_id="target-shape-correction",
     )
@@ -258,13 +261,13 @@ def test_wrong_target_shape_never_stages_earlier_points_and_can_retry_same_job(d
     assert "statement" in failed["error"] and "No candidates were staged" in failed["error"]
     job = backend.transcript_store.get_distill_job(packet["distill_job_id"])
     assert job.status == "reviewing" and job.output_candidate_ids == []
-    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries(packet["project_name"]))
     assert len(rows) == 1 and rows[0].statement == original
     minimal_old = {key: old[key] for key in ("title", "statement", "project_name")}
     saved = finish(packet, [point(packet, corrected, assimilation_disposition="replace",
                                   target_knowledge=[minimal_old], conditions=["with original on first use"])])
     assert saved["success"] and saved["readback_verified"], saved
-    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    rows = asyncio.run(backend.structured_store.knowledge_store.list_entries(packet["project_name"]))
     assert len(rows) == 1 and rows[0].statement == corrected
 
 
@@ -276,7 +279,7 @@ def test_unrelated_action_cannot_be_bound_to_a_saved_rule(device):
     packet = tool_handlers.tool_prepare_session_distill(client="codex", scope="all", session_id="bad-state-binding")
     result = finish(packet, [point(packet, text, retained_state_item=action)], unfinished_work=[action])
     assert result["success"] is False and "exactly match" in result["error"]
-    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
 
 
 @pytest.mark.parametrize("outcome", ["not_applicable", "unverified", "contradicted"])
@@ -289,6 +292,6 @@ def test_inconsistent_write_decision_keeps_job_open_for_same_source_retry(device
     assert bad["success"] is False and "No candidates were staged" in bad["error"], bad
     job = backend.transcript_store.get_distill_job(packet["distill_job_id"])
     assert job.status == "reviewing" and not job.output_candidate_ids
-    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries("global"))
+    assert not asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
     good = finish(packet, [point(packet, text)])
     assert good["success"] and good["readback_verified"] and good["knowledge_changes"], good

@@ -1,0 +1,413 @@
+"""Exercise the authored-note interface through disposable native sessions."""
+from __future__ import annotations
+
+import asyncio
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from unittest.mock import AsyncMock
+
+import pytest
+import zstandard as zstd
+
+from harness_mem.agent_runtime import agent_backend
+from harness_mem.distill import Distill
+from harness_mem.search import search
+from test_compressed_codex_evidence import REPORT, _write, archive as archive
+from test_manual_session_flow import manual_fixture as manual_fixture
+
+
+def _open(d):
+    sessions = d.sessions(clients=["codex"], archived_only=True)["sessions"]
+    return d.open(sessions=sessions, archived_only=True)
+
+
+def _rewrite(path, raw, *extra):
+    raw += b"".join((json.dumps(item) + "\n").encode() for item in extra)
+    path.write_bytes(zstd.ZstdCompressor().compress(raw))
+    os.utime(path, (time.time() - 600,) * 2)
+    return raw
+
+
+def _message(role, text):
+    return {"type": "response_item", "payload": {"type": "message", "role": role,
+            "content": [{"type": "input_text" if role == "user" else "output_text", "text": text}]}}
+
+
+def test_manual_save_does_not_load_dream_or_automatic_execution(archive):
+    path, _ = archive
+    _write(path)
+    # Other tests import workers at collection time. Check the actual host path
+    # in a clean process, including the first callback through the MCP facade.
+    subprocess.run([sys.executable, "-c", """
+import sys
+from harness_mem.distill import Distill
+d = Distill()
+rows = d.sessions(clients=["codex"], archived_only=True)["sessions"]
+page = d.open(sessions=rows, archived_only=True)
+result = d.save(page, [{"title": "Batch policy", "text": sys.argv[1]}])
+assert result["readback_verified"], result
+assert not {"harness_mem.commands.dream", "harness_mem.commands.dream_assimilation",
+            "harness_mem.autonomous.worker", "harness_mem.autonomous.provider"} & sys.modules.keys()
+""", REPORT], cwd=Path(__file__).resolve().parents[2], check=True)
+
+
+def test_short_notes_resolve_earlier_messages_and_paired_tool_records(archive, monkeypatch):
+    path, _ = archive
+    _rewrite(path, _write(path, delegated=True), _message("assistant", "I have another idea."))
+    d = Distill()
+    page = _open(d)
+    assert REPORT in page["text"] and "I have another idea" in page["text"]
+    assert not {"chunks", "native_evidence", "lease_owner", "finalize_contract"} & page.keys()
+    assert not d.find(page, "Parent operation", where="tools")["matches"]
+    pair, = d.find(page, "Local result", where="tools")["matches"]
+    assert pair["call"] == "Check receipts"
+    note = {"title": "Separate batch receipts", "text": REPORT,
+            "quote": [REPORT, {"result": "Local result"}]}
+    bad = d.save(page, [note, dict(note, quote={"user": REPORT})])
+    assert bad["error"] == "needs_review" and bad["issues"][0]["note"] == 2
+    assert not d.find(page, "batch", where="knowledge")["matches"]
+    bad = d.save(page, [dict(note, quote=[REPORT, {"call": "Parent operation", "result": "Local result"}])])
+    assert bad["error"] == "needs_review"
+    from harness_mem import read_knowledge
+
+    lookup = AsyncMock(wraps=read_knowledge.search_current_knowledge)
+    monkeypatch.setattr(read_knowledge, "search_current_knowledge", lookup)
+    result = Distill().save(page["page"], [note])
+    # The shared writer verifies normal retrieval. Finalization should not repeat it.
+    assert sum(REPORT in call.kwargs.get("query", "") for call in lookup.await_args_list) == 1, lookup.await_args_list
+    assert result["success"] and result["readback_verified"], result
+    change, = result["knowledge_changes"]
+    assert change["statement"] == REPORT
+    assert change["source"]["speaker"] == "assistant" and change["source"]["scope"] == "account_only"
+    rendered = Path(result["note"]["path"]).read_text(encoding="utf-8")
+    assert f"**Separate batch receipts**〔1〕　{REPORT}" in rendered
+    assert "助手记述" in rendered and "不能据此认定当前事实或用户授权" in rendered
+    assert rendered.count(REPORT) == 1
+    assert Distill().save(page, [note])["idempotent_replay"]
+    with pytest.raises(ValueError, match="提交不同"):
+        d.save(page, [dict(note, text="Changed conclusion.")])
+    assert Distill().open(batch_id=page["batch_id"])["status"] == "completed"
+    listed, = search("Separate batch receipts")["memories"]
+    assert listed["statement"] == REPORT and listed["source"] == change["source"]
+    preview, = search("Separate batch receipts", detail="candidates")["memories"]
+    assert preview["source"] == listed["source"] and "statement" not in preview
+    readback, = search("Separate batch receipts", detail="full", read_cursor=preview["read_cursor"])["memories"]
+    assert readback["statement"] == REPORT
+    with agent_backend() as backend:
+        entry, = asyncio.run(backend.structured_store.knowledge_store.list_entries(None))
+        assert readback["source"] == {
+            **listed["source"], "session_id": entry.source_report.session_id,
+            "source_id": entry.source_report.source_id, "source_revision": entry.source_report.source_revision,
+            "exchange_indexes": entry.source_report.exchange_indexes,
+        }
+
+
+def test_ambiguous_words_and_unrelated_heuristics(archive):
+    path, _ = archive
+    decision = "Enable export only if the user approves."
+    _rewrite(path, _write(path), _message("assistant", decision),
+             _message("user", decision + " Do not change the archive."))
+    d = Distill()
+    page = _open(d)
+    note = {"title": "Export policy", "text": decision, "quote": decision}
+    conflict = d.save(page, [note])
+    assert conflict["issues"][0]["matches"] == 2
+    assert len(d.find(page, decision)["matches"]) == 2
+    note["quote"] = {"user": decision, "for": "only if the user approves"}
+    result = d.save(page, [note])
+    assert result["success"] and result["knowledge_changes"][0]["statement"] == decision, result
+    assert result["knowledge_changes"][0]["source"] == {"kind": "user_statement", "speaker": "user"}
+    readback, = search("Export policy", detail="full")["memories"]
+    assert readback["source"]["kind"] == "user_statement" and readback["statement"] == decision
+    with agent_backend() as backend:
+        store = backend.structured_store.knowledge_store
+        ref, = asyncio.run(store.list_sources(readback["source"]["knowledge_id"]))
+        assert ref.source_kind == "user_statement" and "exchange=" in ref.locator
+
+
+def test_changed_archive_cannot_be_silently_accepted(archive):
+    path, _ = archive
+    raw = _write(path)
+    d = Distill()
+    page = _open(d)
+    _rewrite(path, raw, _message("user", "Actually, wait."))
+    with pytest.raises(ValueError, match="archived_source_changed"):
+        d.save(page, [{"title": "Receipt advice", "text": REPORT, "quote": REPORT}])
+
+
+def test_no_write_and_pending_work(archive):
+    path, _ = archive
+    _write(path)
+    d = Distill()
+    page = _open(d)
+    assert d.save(page, [])["error"] == "needs_review"
+    result = d.save(page, [], outcome="Discussion only.", pending=["Request a second opinion."])
+    assert result["success"] and result["organization_status"] == "partial", result
+    assert result["unfinished_work"] == ["Request a second opinion."] and not result["knowledge_changes"]
+    assert d.open(batch_id=page["batch_id"])["progress"]["completed"] == 1
+
+
+def test_final_items_and_session_only_remarks_take_one_submission(archive):
+    path, _ = archive
+    rule = "A cancelled video must be shown as cancelled, never as a failed render."
+    once = "For today's smoke test use two clips only."
+    _rewrite(path, _write(path), _message("user", rule), _message("assistant", "OK."),
+             _message("user", once), _message("assistant", "Done."))
+    d = Distill()
+    p = _open(d)
+    notes = [{"title": "Cancellation", "text": rule}]
+    result = Distill().save(p, notes, session_notes=[once])
+    assert result["success"] and result["readback_verified"], result
+    assert [r["statement"] for r in result["knowledge_changes"]] == [rule]
+    assert once in Path(result["note"]["path"]).read_text(encoding="utf-8")
+    with agent_backend() as backend:
+        job = backend.transcript_store.get_distill_job(p["page"].split(":")[-2])
+        review, = job.semantic_review["_memory_point_reviews"].values()
+        assert "Cancellation" in review["reason"]
+        assert "用户原话" in review["reason"]
+        assert not getattr(job, "manual_review", None)
+        assert "_authored_decisions" not in job.semantic_review
+    assert Distill().save(p, notes, session_notes=[once])["idempotent_replay"]
+    with pytest.raises(ValueError, match="提交不同"):
+        d.save(p, notes)
+
+
+def test_session_only_decision_survives_zero_promotions_without_becoming_knowledge(archive):
+    path, _ = archive
+    once = "Only this draft has an eight-page limit."
+    _rewrite(path, _write(path), _message("user", once), _message("assistant", "OK."))
+    d = Distill()
+    p = _open(d)
+    result = d.save(p, [], session_notes=[once])
+    assert result["success"] and result["knowledge_changes"] == []
+    text = Path(result["note"]["path"]).read_text(encoding="utf-8")
+    assert once in text.split("## 最终结果")[0]
+    assert "本次未新增或替换长期记忆。" in text
+    assert not search("Draft length")["memories"]
+
+
+def test_historical_claim_cannot_become_current_fact(archive):
+    path, _ = archive
+    _write(path)
+    d = Distill()
+    p = _open(d)
+    notes = [{"title": "Old deployment report", "text": REPORT}]
+    assert not d.save(p, [dict(notes[0], action="fact")])["success"]
+    assert not d.save(p, [dict(notes[0], quote={"user": REPORT})])["success"]
+    result = d.save(p, [], pending=["Check current deployment before use."])
+    assert result["success"] and result["unfinished_work"] and not result["knowledge_changes"]
+
+
+def test_pages_resume_without_a_lease_or_lost_notes(manual_fixture):
+    backend, root, write = manual_fixture
+    path = write("reading", text="Review these records.")
+    with path.open("a", encoding="utf-8") as stream:
+        for index in range(200):
+            stream.write("\n" + json.dumps({"role": "user", "message": {
+                "content": [{"type": "text", "text": f"Source {index} " * 80}]}}))
+    d = Distill(backend.data_dir)
+    page = d.open(sessions=d.sessions(project_root=str(root), clients=["cursor"])["sessions"])
+    batch = page["batch_id"]
+    assert not page["last"] and page == Distill(backend.data_dir).open(batch_id=batch)
+    with pytest.raises(ValueError, match="剩余页"):
+        d.save(page, [], outcome="Nothing durable.")
+    assert d.open(batch_id=batch, pause=True)["paused"]
+    with pytest.raises(ValueError, match="paused"):
+        d.advance(page)
+    assert d.open(batch_id=batch, continue_batch=True)["page"] == page["page"]
+    first = page
+    texts = []
+    while not page["last"]:
+        texts.append(page["text"])
+        page = d.advance(page["page"], note="Read this part.")
+        assert page["reading_notes"] == ["Read this part."] * len(texts)
+        assert page == Distill(backend.data_dir).open(batch_id=batch)
+    with pytest.raises(ValueError, match="进度"):
+        d.advance(first)
+    assert "".join([*texts, page["text"]]).encode() == path.read_bytes()
+    assert d.save(page, [], outcome="No lasting conclusions.")["success"]
+    assert d.open(batch_id=batch)["progress"]["completed"] == 1
+
+
+def test_pausing_a_shared_session_does_not_permanently_stop_another_batch(manual_fixture):
+    backend, root, write = manual_fixture
+    write("shared", text="Read this session in two batches.")
+    d = Distill(backend.data_dir)
+    first, second = [
+        d.open(sessions=d.sessions(project_root=str(root), clients=["cursor"])["sessions"])
+        for _ in range(2)
+    ]
+    assert first["batch_id"] != second["batch_id"]
+    assert d.open(batch_id=first["batch_id"], pause=True)["paused"]
+    blocked = d.open(batch_id=second["batch_id"])
+    assert not blocked["success"] and blocked["error"] == "batch_paused"
+    assert d.open(batch_id=first["batch_id"], continue_batch=True)["page"] == first["page"]
+    assert d.open(batch_id=second["batch_id"])["page"] == second["page"]
+
+
+def test_current_version_selection_and_confirmation(archive):
+    path, _ = archive
+    blue = "Use blue as the default color on the dashboard."
+    green = "Use green as the default color on the dashboard."
+    red = "Use red as the default color on the dashboard."
+    raw = _rewrite(path, _write(path), _message("user", blue), _message("assistant", "Understood."))
+    d = Distill()
+    note = {"title": "Default dashboard color", "text": blue, "quote": blue}
+    first = d.save(_open(d), [note])
+    assert first["readback_verified"], first
+    raw = _rewrite(path, raw, _message("user", "Thanks!"), _message("assistant", "Welcome."))
+    page = _open(d)
+    assert blue in str(page["related"]), page
+    confirmed = d.save(page, [note])
+    assert confirmed["success"] and not confirmed["knowledge_changes"], confirmed
+    assert "已有相同知识" in str(confirmed), confirmed
+    raw = _rewrite(path, raw, _message("user", green), _message("assistant", "OK."))
+    page = _open(d)
+    note.update(text=green, quote=green)
+    issue = d.save(page, [note])["issues"][0]
+    old, = issue["existing"]
+    assert old["statement"] == blue
+    note.update(replace=old["choice"], why="New user choice for the dashboard only.")
+    result = d.save(page, [note])
+    assert result["success"] and result["removed_count"] == 1, result
+    assert result["knowledge_changes"][0]["statement"] == green
+    _rewrite(path, raw, _message("user", red), _message("assistant", "OK."))
+    page = _open(d)
+    assert d.save(page, [dict(note, text=red, quote=red)])["error"] == "needs_review"
+    assert green in str(d.find(page, "Default dashboard color", where="knowledge"))
+
+
+def test_reading_page_cannot_cross_batches_and_literal_note_needs_no_quote(archive):
+    path, _ = archive
+    _write(path)
+    d = Distill()
+    page = _open(d)
+    with pytest.raises(ValueError, match="不属于"):
+        d.save(page["page"].replace(page["batch_id"], "another"), [])
+    result = d.save(page, [{"title": "Separate batch receipts", "text": REPORT}])
+    assert result["success"] and REPORT in str(result["knowledge_changes"]), result
+
+
+def test_project_file_quotes_are_checked_in_scope(manual_fixture):
+    backend, root, write = manual_fixture
+    policy = "Use a separate release receipt for each project."
+    (root / "policy.txt").write_text(policy, encoding="utf-8")
+    write("policy", text="Check the release policy.")
+    d = Distill(backend.data_dir)
+    sessions = d.sessions(project_root=str(root), clients=["cursor"])["sessions"]
+    page = d.open(sessions=sessions, project_root=str(root))
+    note = {"title": "Release policy", "text": policy, "quote": {"file": "../other.txt", "quote": policy}}
+    assert d.save(page, [note])["error"] == "needs_review"
+    note["quote"]["file"] = "policy.txt"
+    result = d.save(page, [note])
+    assert result["success"] and result["readback_verified"], result
+    assert result["knowledge_changes"][0]["statement"] == policy
+
+
+def test_matching_tool_results_do_not_select_an_arbitrary_call(archive):
+    path, _ = archive
+    _rewrite(path, _write(path),
+             {"type": "response_item", "payload": {"type": "function_call", "name": "inspect",
+                                                    "call_id": "2", "arguments": "Second receipt"}},
+             {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "2",
+                                                    "output": "Local result"}})
+    d = Distill()
+    page = _open(d)
+    op = {"result": "Local result"}
+    note = {"title": "Separate batch receipts", "text": REPORT, "quote": [REPORT, op]}
+    issue, = d.save(page, [note])["issues"]
+    assert issue["matches"] == 2
+    op["choice"] = next(row["choice"] for row in issue["calls"] if row["call"] == "Second receipt")
+    assert d.save(page, [note])["readback_verified"]
+
+
+def test_changed_condition_is_not_confirmed_by_similarity(archive):
+    path, _ = archive
+    before = "Allow local exports for at most 30 days after approval."
+    after = before.replace("30 days", "60 days")
+    raw = _rewrite(path, _write(path), _message("user", before), _message("assistant", "OK."))
+    d = Distill()
+    assert d.save(_open(d), [{"title": "Receipt retention", "text": before}])["success"]
+    _rewrite(path, raw, _message("user", after), _message("assistant", "OK."))
+    page = _open(d)
+    candidate = {"title": "Different export title", "text": after}
+    result = d.save(page, [candidate])
+    assert result["error"] == "needs_review" and before in str(result["issues"])
+    assert after not in str(d.find(page, "export", where="knowledge")["matches"])
+    result = d.save(page, [], outcome="The expiry period needs clarification.")
+    assert result["success"] and not result["knowledge_changes"], result
+
+
+def test_claim_digest_covers_stored_text_and_quote_keeps_original_spacing(archive):
+    path, _ = archive
+    original = "Please archive    only the approved reports."
+    canonical = "Please archive only the approved reports."
+    _rewrite(path, _write(path),
+             _message("user", "<environment_context>powershell</environment_context>"),
+             _message("user", "<subagent_notification>review passed</subagent_notification>"),
+             _message("user", '<in-app-browser-context source="ambient-ui-state">active tab'
+                      '</in-app-browser-context>\n## My request:\n' + original),
+             _message("assistant", "OK."))
+    d = Distill()
+    page = _open(d)
+    for synthetic in ("powershell", "review passed", "active tab"):
+        assert not d.find(page, synthetic)["matches"]
+    assert original in str(d.find(page, original))
+    result = d.save(page, [{"title": "Archive scope", "text": original}])
+    assert result["success"] and result["knowledge_changes"][0]["statement"] == canonical, result
+    with agent_backend(d.data_dir) as backend:
+        store = backend.structured_store.knowledge_store
+        entry, = asyncio.run(store.list_entries(page["project"]))
+        source, = asyncio.run(store.list_sources(entry.id))
+        binding, = source.bindings
+        assert binding.target_sha256 == sha256(canonical.encode()).hexdigest()
+        assert binding.quote_sha256 == sha256(original.encode()).hexdigest()
+
+
+def test_realtime_input_is_not_duplicated_by_transcript_or_confused_with_assistant(archive):
+    path, _ = archive
+    decision = "Use the same voice across shots."
+    envelope = (f"<realtime_delegation>\n  <input>{decision}</input>\n"
+                f"  <transcript_delta>assistant: Try the studio preset.\nuser: {decision}</transcript_delta>\n"
+                "</realtime_delegation>")
+    tail = ("<realtime_delegation><source>transcript_tail_flush</source>"
+            "<input>Session ended.</input><transcript_delta>assistant: Stop now.</transcript_delta>"
+            "</realtime_delegation>")
+    _rewrite(path, _write(path), _message("user", envelope), _message("assistant", "OK."),
+             _message("user", tail), _message("assistant", "Done."))
+    d = Distill()
+    page = _open(d)
+    for quote in ("Try the studio preset.", "Session ended.", "Stop now."):
+        assert not d.find(page, quote)["matches"]
+        assert d.save(page, [{"title": "Voice", "text": quote}])["error"] == "needs_review"
+    assert d.find(page, decision)["matches"] == [{"user": decision}]
+    result = d.save(page, [{"title": "Voice continuity", "text": decision}])
+    assert result["readback_verified"] and result["knowledge_changes"][0]["statement"] == decision
+    with agent_backend(d.data_dir) as backend:
+        store = backend.structured_store.knowledge_store
+        entry, = asyncio.run(store.list_entries(page["project"]))
+        ref, = asyncio.run(store.list_sources(entry.id))
+        binding, = ref.bindings
+        assert binding.start == envelope.index(decision)
+        assert envelope[binding.start:binding.end] == decision
+
+
+def test_missing_host_activity_proof_explains_both_tool_lookup_and_save(monkeypatch):
+    from harness_mem.commands import note_source
+    from harness_mem.commands.manual_notes import _receipt
+
+    code = "native_evidence_liveness_unknown"
+    trace = {"status": "unavailable", "reason_codes": [code]}
+    monkeypatch.setattr(note_source, "native_tool_evidence", lambda *args, **kwargs: trace)
+    source = note_source.NoteSource(None, None)
+    with pytest.raises(note_source.ReviewNeeded, match="state_5.sqlite") as failure:
+        _ = source.pairs
+    receipt = _receipt({"success": False, "error": code, "native_evidence": trace})
+    assert not receipt["success"] and receipt["error"] == code
+    assert "state_5.sqlite" in receipt["message"] and "原批次" in receipt["message"]
+    assert failure.value.issue["reasons"] == receipt["native_evidence"]["reason_codes"]

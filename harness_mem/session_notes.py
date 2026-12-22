@@ -210,6 +210,9 @@ def render_session_note(job: SessionDistillJob) -> str:
     outcome = _user_visible_text(
         review.get("final_outcome") or "No final outcome was recorded."
     )
+    # The runtime replaces the displayed outcome when nothing is promoted.
+    # Keep explicit session-only remarks separate from that authoritative status.
+    remarks = review.get("_authored_notes") if review.get("_authored_digest") else None
     unfinished = [
         _user_visible_text(item)
         for item in review.get("unfinished_work", [])
@@ -217,6 +220,8 @@ def render_session_note(job: SessionDistillJob) -> str:
     ]
     promotion = dict(job.promotion_summary or {})
     packet = dict(promotion.get("answer_packet") or {})
+    promoted_items = list(packet.get("promoted_items") or [])
+    owners = sorted({item.get("project_name") or job.project_name for item in promoted_items})
     completion_label = _readable_label(job.completion_disposition, _COMPLETION_LABELS, "状态未知")
     if packet.get("answer_status") in {"PARTIAL", "UNANSWERED", "CONTRADICTED", "STALE"}:
         if promotion.get("promoted"):
@@ -238,6 +243,8 @@ def render_session_note(job: SessionDistillJob) -> str:
         "",
         summary or UNRECOVERABLE_SESSION_SUMMARY,
         "",
+        *(["## 仅供本场回顾", "", *[f"- {_user_visible_text(s)}" for s in remarks], ""]
+          if isinstance(remarks, list) and remarks else []),
         "## 最终结果",
         "",
         outcome,
@@ -280,7 +287,8 @@ def render_session_note(job: SessionDistillJob) -> str:
                 _PROMOTION_STATUS_LABELS,
                 "未写入长期记忆",
             ),
-            f"- 记忆归属项目：{packet.get('destination_project') or job.project_name}",
+            f"- 会话来源项目：{job.project_name}",
+            f"- 记忆归属项目：{'、'.join(owners) or '本次无新增或替换'}",
             "",
             "### 写入的长期记忆",
             "",
@@ -293,16 +301,23 @@ def render_session_note(job: SessionDistillJob) -> str:
             "",
         ]
     )
-    promoted_items = list(packet.get("promoted_items") or [])
     insertion = len(lines) - 2
-    rendered_items = [
-        (
-            f"- **{item.get('title') or '长期记忆'}**："
-            f"{item.get('fact') or ''}"
-        )
-        for item in promoted_items
-    ] or ["- 无。"]
-    lines[insertion:insertion] = rendered_items + [""]
+    references: dict[tuple[str, str], int] = {}
+    rendered_items = []
+    for item in promoted_items:
+        source = item.get("source") or {}
+        marker = ""
+        if source.get("scope") == "account_only":
+            speaker = {"user": "用户", "assistant": "助手"}.get(source.get("speaker"), "未知")
+            key = (speaker, source.get("period", "时间不详"))
+            marker = f"〔{references.setdefault(key, len(references) + 1)}〕"
+        owner = f"【{item.get('project_name') or job.project_name}】" if len(owners) > 1 else ""
+        rendered_items.append(f"- {owner}**{item.get('title') or '长期记忆'}**{marker}　{item.get('fact') or ''}")
+    if references:
+        rendered_items.extend(["", "以下来源仅支持当时的记述，不能据此认定当前事实或用户授权。", ""])
+        for (speaker, period), index in references.items():
+            rendered_items.append(f"- 〔{index}〕{period} · {speaker}记述")
+    lines[insertion:insertion] = (rendered_items or ["- 无。"]) + [""]
     return "\n".join(lines)
 
 

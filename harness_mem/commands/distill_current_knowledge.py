@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from harness_mem.commands.dream_assimilation import _entry_version_snapshot
+from harness_mem.core.schemas.knowledge import entry_version_snapshot
 from harness_mem.commands.evidence_admission import (
     _reopen_complete_user_context,
     _source_report_author_indexes,
@@ -56,18 +56,16 @@ async def manual_knowledge_context(
                 modules.append(list(path))
                 remaining -= cost
 
+        kinds: dict[str, tuple[str, ...]] = {}
+        current = await search_current_knowledge(
+            backend, project_name=project if scope == "project" or not include_current else None,
+            query=query, source_context=True, limit=None if include_current else 9, source_kinds=kinds,
+        )
+        candidates = project_memory_entries(current, include_project=True, include_modules=True, source_kinds=kinds)
         if include_current:
-            current = await search_current_knowledge(
-                backend, project_name=project if scope == "project" else None,
-                query=query, source_context=True,
-            )
-            rows = project_memory_entries(current, include_project=True, include_modules=True)
+            rows = candidates
             limited = False
         else:
-            current = await search_current_knowledge(
-                backend, project_name=project, query=query, source_context=True, limit=9,
-            )
-            candidates = project_memory_entries(current, include_project=True, include_modules=True)
             rows = []
             limited = len(current) > 8
             remaining = 1200
@@ -180,9 +178,9 @@ async def current_source_knowledge(
                     'source_revision': old_revision, 'source_kind': source.source_kind,
                     'role': role})
             else:
-                snapshot = _entry_version_snapshot(entry)
+                snapshot = entry_version_snapshot(entry)
                 current = await store.get_entry(entry.id, project_name=job.project_name, project_root=project_root)
-                if (current is not None and _entry_version_snapshot(current) == snapshot
+                if (current is not None and entry_version_snapshot(current) == snapshot
                         and await store.list_sources(entry.id) == sources):
                     result.append({**snapshot, 'comparison_only': True,
                         'kind': 'current_knowledge_comparison_not_source_evidence',

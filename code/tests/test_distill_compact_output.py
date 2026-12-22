@@ -63,7 +63,8 @@ def test_two_original_short_sessions_through_local_handlers_and_reopened_storage
         "Correction to my earlier retention preference: from now on retain independently verifiable "
         "facts for fourteen days, not thirteen days. Also, for future collaboration, answer in concise Chinese."
     )
-    paths = [write("a-first", first), write("b-corrected", second, roots=[tmp_path / "former-workspace"])]
+    roots = [tmp_path / "former-workspace"]
+    paths = [write("a-first", first, roots=roots), write("b-corrected", second, roots=roots)]
     originals = [path.read_bytes() for path in paths]
     rows = tool_inspect_sessions(clients=["codex"])["sessions"]
     packet, prepare1 = _measured(tool_handlers.tool_prepare_session_distill, {"scope": "all", "batch_sessions": rows})
@@ -127,7 +128,7 @@ def test_two_original_short_sessions_through_local_handlers_and_reopened_storage
         monkeypatch.setattr(tool_handlers, "_backend_provider", lambda: reopened)
         current, _ = _measured(tool_handlers.tool_search_memory, {"query": ""})
         assert {row["statement"] for row in current["memories"]} == {corrected, language}
-        entries = asyncio.run(reopened.structured_store.knowledge_store.list_entries("global"))
+        entries = asyncio.run(reopened.structured_store.knowledge_store.list_entries("former-workspace"))
         assert {entry.statement for entry in entries} == {corrected, language}
         jobs = list(reopened.transcript_store.list_distill_jobs())
         assert len(jobs) == 2 and all(job.status == "completed" for job in jobs)
@@ -178,7 +179,7 @@ def test_failure_retains_reason_job_and_batch_resume(device):
     assert invalid["success"] is False and invalid["reason_codes"] == ["semantic_review_invalid"]
     assert "readback_verified" not in invalid
     assert invalid["distill_job_id"] == packet["distill_job_id"] and invalid["distill_status"] == "reviewing"
-    assert asyncio.run(backend.structured_store.knowledge_store.list_entries("global")) == []
+    assert asyncio.run(backend.structured_store.knowledge_store.list_entries(None)) == []
     resumed, _ = _measured(tool_handlers.tool_prepare_session_distill, {"batch_id": packet["batch_id"], "retry_failures": True})
     assert resumed["success"] and resumed["distill_job_id"] == packet["distill_job_id"]
 

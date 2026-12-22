@@ -4,14 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from harness_mem import read_knowledge
 from harness_mem.autopilot_search import plan_autopilot_search
 from harness_mem.core.schemas import KnowledgeEntry
 from harness_mem.read_knowledge import (
-    contextual_part_matches, is_focused_compound_query, is_long_query, is_natural_question,
-    list_current_knowledge, search_current_knowledge,
+    contextual_part_matches, is_focused_compound_query, is_long_query,
 )
 
 from .handler_facade_proxy import tool_handlers_facade as _core
@@ -45,8 +46,12 @@ def tool_search_memory(
     read_cursor: str | None = None,
     _render_response: Callable[[dict[str, Any]], Any] | None = None,
     _candidate_only: bool = False,
+    _read_only_dir: Path | None = None,
+    _include_weak: bool = False,
 ) -> dict:
     """Read useful current facts, with whole-entry continuation for larger sets."""
+    if not isinstance(_include_weak, bool):
+        return {"status": "invalid", "memories": [], "reason": "include_weak must be a boolean."}
     if scope not in {"all", "project"}:
         return {"success": False, "error": "scope must be project or all"}
     if scope == "project" and not project_name:
@@ -61,47 +66,64 @@ def tool_search_memory(
     selected_project = project_name if scope == "project" else None
     query = query.strip()
     discovery: dict[str, Any] = {}
-    contextual_search: dict[str, Any] = {}
-    if task_context is not None:
-        contextual_search["task_context"] = task_context
-    if task_context is not None or is_natural_question(query):
-        contextual_search["discovery"] = discovery
+    source_kinds: dict[str, tuple[str, ...]] = {}
     try:
-        backend = _get_backend()
-        if backend.runtime_state == "degraded_fallback" or backend.runtime_error:
-            return {
-                "project_name": selected_project, "query": query,
-                "status": "unavailable", "memories": [],
-                "reason": "Memory storage is not ready. Check the selected data directory before retrying.",
-            }
-        entries = asyncio.run(
-            search_current_knowledge(
-                backend, project_name=selected_project, query=query, expand_long_query=True,
-                **contextual_search,
-            )
-            if query or task_context is not None else list_current_knowledge(backend, project_name=selected_project)
-        )
-    except (OSError, ValueError, sqlite3.Error):
+        if _read_only_dir is not None:
+            from harness_mem.search.project import read_current_rows
+
+            data_dir = _read_only_dir
+            rows, source_kinds = read_current_rows(data_dir, selected_project)
+        else:
+            backend = _get_backend()
+            if backend.runtime_state == "degraded_fallback" or backend.runtime_error:
+                return {
+                    "project_name": selected_project, "query": query,
+                    "status": "unavailable", "memories": [],
+                    "reason": "Memory storage is not ready. Check the selected data directory before retrying.",
+                }
+            data_dir = backend.data_dir
+            rows = asyncio.run(read_knowledge._current_entries(
+                backend, project_name=selected_project, project_root=None, source_kinds=source_kinds,
+            ))
+    except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
         return {
             "project_name": selected_project, "query": query,
             "status": "unavailable", "memories": [],
             "reason": "Current memory could not be read. Check storage availability before retrying.",
         }
 
+    if query or task_context is not None:
+        entries = read_knowledge.rank_current_knowledge(
+            rows, project_name=selected_project, query=query, data_dir=data_dir,
+            user_search=_read_only_dir is not None, include_weak=_include_weak,
+            expand_long_query=True, source_kinds=source_kinds, discovery=discovery, task_context=task_context,
+        )
+    else:
+        entries = read_knowledge.browse_current_knowledge(rows, project_name=selected_project, source_kinds=source_kinds)
+
+    if _include_weak:
+        # Bind paging and selected reads to the same breadth as the first call.
+        discovery["binding"] = "expanded:" + discovery.get("binding", "")
     parsed_parts = discovery.get("question_parts", []) if detail == "auto" and not _candidate_only else []
     multipart = bool(parsed_parts) and not _include_diagnostics and _render_response is None
     parts = parsed_parts if cursor is None else []
-    retrieval_id = _new_retrieval_id()
+    retrieval_id = _new_retrieval_id() if _read_only_dir is None else ""
     surface = "search_memory" if scope == "project" else "search_all"
     candidate_only = detail == "candidates" or bool(
         not multipart and (query or task_context is not None) and detail == "auto" and (
             _candidate_only or task_context is not None or is_long_query(query) or is_focused_compound_query(query)
         )
     )
+    inline_short = (
+        _read_only_dir is not None and candidate_only and detail == "auto"
+        and task_context is None and not _candidate_only
+    )
     project_candidates = memory_candidate_projector(
         entries, query=query, project_name=selected_project, scope=scope,
         task_context=task_context, retrieval_binding=discovery.get("binding"),
+        inline_short=inline_short,
         whole_if_cheaper=task_context is not None and detail == "auto" and not _candidate_only,
+        source_kinds=source_kinds,
     )
     compact = False
     include_parts = True
@@ -117,7 +139,7 @@ def tool_search_memory(
         grouped: dict[str, list[KnowledgeEntry]] = {}
         for entry in surfaced:
             grouped.setdefault(entry.project_name, []).append(entry)
-        if selected_project is not None:
+        if selected_project is not None and not grouped:
             grouped.setdefault(selected_project, [])
         return grouped
 
@@ -128,6 +150,9 @@ def tool_search_memory(
         receipts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         reading = dict(reading)
+        if _include_weak and reading.get("continuation"):
+            call = reading["continuation"]
+            reading["continuation"] = {**call, "arguments": {**call["arguments"], "include_weak": True}}
         if candidate_only:
             memories = project_candidates(page, index)
             if detail == "candidates" and reading.get("continuation") and not index:
@@ -137,6 +162,7 @@ def tool_search_memory(
         else:
             memories = project_memory_entries(
                 page, include_project=scope == "all", include_modules=not query,
+                source_kinds=source_kinds, source_details=detail == "full",
             )
         if index and not candidate_only:
             memories = [{key: value for key, value in row.items() if key != "statement"}
@@ -182,7 +208,17 @@ def tool_search_memory(
                 "relevance": "unassessed",
                 **({"reason": discovery["reason"]} if discovery.get("reason") else {}),
             }
-        if compact and candidate_only:
+        if inline_short and not index and memories:
+            if all("statement" in row for row in memories):
+                payload["status"] = "answered"
+            else:
+                payload["detail"] = "mixed" if any("statement" in row for row in memories) else "candidates"
+                if not compact:
+                    payload["message"] = (
+                        "Check applicability. Open incomplete previews with the same query and scope, "
+                        "detail=full and read_cursor. Statements are complete."
+                    )
+        elif compact and candidate_only:
             if not index:
                 payload["detail"] = "mixed" if any("statement" in item for item in memories) else "candidates"
         elif candidate_only and index:
@@ -214,7 +250,8 @@ def tool_search_memory(
             payload["retry_without_project_filter"] = {
                 "only_if": "user_did_not_request_project_only",
                 "tool": "search_memory",
-                "arguments": {"query": query, "scope": "all"},
+                "arguments": {"query": query, "scope": "all",
+                              **({"include_weak": True} if _include_weak else {})},
                 **({"reuse_arguments": ["task_context"]} if task_context is not None else {}),
             }
         if not _include_diagnostics:
@@ -264,7 +301,8 @@ def tool_search_memory(
                            else "current project knowledge lexically matched the query"
                            if scope == "project" else "current knowledge lexically matched the query"),
                 "summary": f"{memory['title']}: {memory['statement']}",
-                **({"project_name": entry.project_name} if scope == "all" else {}),
+                **({"source": memory["source"]} if "source" in memory else {}),
+                **({"project_name": entry.effective_project} if scope == "all" else {}),
             }
             for entry, memory in zip(surfaced, [item for item in memories if "statement" in item])
         ]
@@ -311,7 +349,7 @@ def tool_search_memory(
             ),
             cursor=cursor, detail="auto" if detail == "candidates" else detail, render=render,
             task_context=task_context, retrieval_binding=discovery.get("binding"),
-            incremental=multipart or (
+            incremental=multipart or inline_short or (
                 task_context is not None and detail == "auto" and not _candidate_only and _render_response is None
             ),
             page_limit=6 if multipart else None,
@@ -337,6 +375,9 @@ def tool_search_memory(
             "project_name": selected_project, "query": query,
             "status": "invalid", "memories": [], "reason": str(exc),
         }
+
+    if _read_only_dir is not None:
+        return build_payload(page, reading, index)
 
     # Only whole facts actually returned receive search hits. An index is a
     # reading aid, not evidence that its hidden statement reached the Agent.

@@ -225,6 +225,6 @@ def test_legacy_and_sqlite_hm_finalization_read_back_ordinary_knowledge(tmp_path
         monkeypatch.setattr(tool_handlers, "_backend_provider", lambda: reopened)
         for title, statement in results.values():
             found = handlers.tool_search_memory(query=title, scope="project", project_name="project", detail="full")
-            assert {"title": title, "statement": statement} in found["memories"]
+            assert {"title": title, "statement": statement, "source": {"kind": "repository"}} in found["memories"]
     finally:
         asyncio.run(reopened.close())

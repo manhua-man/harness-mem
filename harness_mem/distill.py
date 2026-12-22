@@ -3,29 +3,32 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
 from harness_mem.agent_runtime import agent_backend
-from harness_mem.commands.manual_distill import is_manual_distill_job, manual_job_guard, paused_batch_error
+from harness_mem.commands.manual_distill import manual_job_guard
+from harness_mem.commands.manual_notes import acknowledge, find_passages, reading_page, save_notes
+from harness_mem.commands.note_source import NoteSource, ReviewNeeded
 from harness_mem.core.schemas.session_distill import SessionDistillJob
-from harness_mem.mcp.distill_handlers import (
-    _finalize_call_contract,
-    tool_finalize_session_distill,
-    tool_prepare_session_distill,
-    tool_submit_distill_chunk,
-)
+from harness_mem.mcp.distill_handlers import tool_prepare_session_distill
 from harness_mem.mcp.session_handlers import tool_inspect_sessions
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend, resolve_default_data_dir
 
 
-def _manual_job(backend: LocalMemoryBackend, job_id: str) -> SessionDistillJob:
+def _manual_job(backend: LocalMemoryBackend, job_id: str, batch_id: str) -> SessionDistillJob:
     job = backend.transcript_store.get_distill_job(job_id)
-    if job is None or not job.manual_only or not is_manual_distill_job(backend, job):
-        raise ValueError("select the session with Distill.prepare before reviewing its job")
-    reason = paused_batch_error(backend, job) or manual_job_guard(backend, job)
+    if job is None or not job.manual_only:
+        raise ValueError("select the session with Distill.open before reading its pages")
+    reason = manual_job_guard(backend, job, batch_id=batch_id)
     if reason:
         raise ValueError(reason)
     return job
+
+
+def _page(backend, page):
+    token = page["page"] if isinstance(page, dict) else page
+    batch, job_id, index = token.rsplit(":", 2)
+    job = _manual_job(backend, job_id, batch)
+    return NoteSource(backend, job), int(index), batch
 
 
 class Distill:
@@ -54,72 +57,56 @@ class Distill:
             offset=offset, page_chars=page_chars, _data_dir=self.data_dir,
         )
 
-    def prepare(
+    def open(
         self, *, sessions: list[dict] | None = None, batch_id: str | None = None,
-        project_root: str | None = None, project_name: str | None = None,
-        evidence_mode: str = "raw", chunk_limit: int = 1, budget_tokens: int = 3000,
+        project_root: str | None = None, archived_only: bool = False,
         pause: bool = False, continue_batch: bool = False, retry_failures: bool = False,
-        archived_only: bool = False,
     ) -> dict:
-        """Freeze a selection, or continue exactly its recorded sources and checkpoints."""
-        if (sessions is None) == (batch_id is None) or sessions == [] or batch_id == "":
-            raise ValueError("provide a nonempty session selection or an existing batch_id")
-        with agent_backend(self.data_dir):
-            result = tool_prepare_session_distill(
-                batch_sessions=sessions, batch_id=batch_id, project_name=project_name,
-                project_root=project_root, evidence_mode=evidence_mode, chunk_limit=chunk_limit,
-                budget_tokens=budget_tokens, pause=pause, continue_batch=continue_batch,
-                retry_failures=retry_failures, archived_only=archived_only,
-            )
-        if result.get("success") and result.get("distill_status") == "reviewing" and "finalize_contract" not in result:
-            result["finalize_contract"] = _finalize_call_contract(result["distill_job_id"])
-        return result
-
-    def checkpoint(self, job_id: str, chunk_id: str, lease_owner: str, result: dict) -> dict:
-        """Record the current Agent's completed reading of one leased chunk."""
+        """Return the next complete page and related knowledge, without leasing it."""
+        if bool(sessions) == bool(batch_id):
+            raise ValueError("provide a session selection or its original batch_id")
         with agent_backend(self.data_dir) as backend:
-            _manual_job(backend, job_id)
-            return tool_submit_distill_chunk(job_id, chunk_id, lease_owner, result)
+            packet = tool_prepare_session_distill(
+                batch_sessions=sessions, batch_id=batch_id, project_root=project_root,
+                archived_only=archived_only, pause=pause, continue_batch=continue_batch,
+                retry_failures=retry_failures, evidence_mode="raw", _manual_pages=True,
+            )
+            if not packet.get("success") or not packet.get("distill_job_id") or packet.get("paused"):
+                return packet
+            job = _manual_job(backend, packet["distill_job_id"], packet["batch_id"])
+            return reading_page(NoteSource(backend, job), packet["batch_id"])
 
-    def read(
-        self, job_id: str, *, exchange_indexes: list[int] | None = None,
-        native_evidence: dict[str, Any] | None = None,
+    def advance(self, page: str | dict, *, note: str | None = None) -> dict:
+        """Acknowledge one fully read page and return the next page of the same source."""
+        with agent_backend(self.data_dir) as backend:
+            source, index, batch = _page(backend, page)
+            acknowledge(source, index, note=note)
+            return reading_page(source, batch)
+
+    def find(self, page: str | dict, query: str, *, where: str = "conversation", offset: int = 0) -> dict:
+        """Look up passages, paired tool results, or related current knowledge."""
+        with agent_backend(self.data_dir) as backend:
+            source, _, _ = _page(backend, page)
+            try:
+                return find_passages(source, query, where, offset)
+            except ReviewNeeded as exc:
+                return {"success": False, **exc.issue}
+
+    def save(
+        self, page: str | dict, notes: list[dict], *, outcome: str | None = None,
+        pending: list[str] | None = None, conflicts: list[str] | None = None,
+        session_notes: list[str] | None = None, decisions: list[dict] | None = None,
     ) -> dict:
-        """Return frozen exchange references or verify one page of native evidence."""
-        if bool(exchange_indexes) == bool(native_evidence):
-            raise ValueError("choose exchange indexes or a prepared native evidence request")
+        """Submit final knowledge and optional session-only remarks. Decisions resume legacy jobs only."""
         with agent_backend(self.data_dir) as backend:
-            job = _manual_job(backend, job_id)
-            if exchange_indexes and job.status != "reviewing":
-                raise ValueError("finish reading the selected chunks before requesting review evidence")
-            return tool_prepare_session_distill(
-                project_name=job.project_name, project_root=job.project_root,
-                distill_job_id=job_id, run_ingest=False, drilldown_exchange_indexes=exchange_indexes,
-                native_evidence=native_evidence,
-            )
-
-    def finish(
-        self, job_id: str, *, semantic_review: dict, memory_points: list[dict[str, Any]],
-        condition_exclusions: dict[str, str] | None = None,
-    ) -> dict:
-        """Validate the Agent's decisions, persist supported facts, and report the verified outcome."""
-        with agent_backend(self.data_dir) as backend:
-            job = _manual_job(backend, job_id)
-            return tool_finalize_session_distill(
-                job.project_name, job_id, semantic_review, memory_points=memory_points,
-                condition_exclusions=condition_exclusions,
-            )
-
-    def revisit(self, job_id: str) -> dict:
-        """Reopen unresolved judgments against the same reviewed source."""
-        with agent_backend(self.data_dir) as backend:
-            job = _manual_job(backend, job_id)
-            if job.status != "completed":
-                raise ValueError("resume the frozen batch to continue an unfinished job")
-            return tool_prepare_session_distill(
-                project_name=job.project_name, distill_job_id=job_id,
-                run_ingest=False, retry_failures=True,
-            )
+            source, index, _ = _page(backend, page)
+            try:
+                return save_notes(source, index, notes, outcome=outcome, decisions=decisions,
+                                  session_notes=[] if session_notes is None else session_notes,
+                                  pending=[] if pending is None else pending,
+                                  conflicts=[] if conflicts is None else conflicts)
+            except ReviewNeeded as exc:
+                return {"success": False, "error": "needs_review", "issues": [exc.issue]}
 
     def cleanup(self, batch_id: str, *, apply: bool = False) -> dict:
         """Preview verified processed sources; apply only an explicitly requested deletion."""

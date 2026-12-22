@@ -90,15 +90,14 @@ class _CanonicalVerbatimBlobPath:
 
 
 class LocalVerbatimStore:
-    """Verbatim store backed by JSON blobs + SQLite FTS index.
+    """Canonical observations, with a rebuildable SQLite search index."""
 
-    raw_content is stored as individual JSON files under data_dir/verbatim/{id}.json
-    Metadata and FTS index live in data_dir/verbatim_index.sqlite
-    """
-
-    def __init__(self, data_dir: Path, *, canonical_mode: bool = True):
+    def __init__(self, data_dir: Path, *, canonical_mode: bool = True,
+                 defer_text_index: bool = False):
         self.data_dir = Path(data_dir)
         self.canonical_mode = canonical_mode
+        self._defer_text_index = canonical_mode and defer_text_index
+        self._needs_backfill = self._defer_text_index
         self._canonical = CanonicalStoreRuntime(self.data_dir) if canonical_mode else None
         self.blob_dir = self.data_dir / "verbatim"
         self.blob_dir.mkdir(parents=True, exist_ok=True)
@@ -130,15 +129,15 @@ class LocalVerbatimStore:
                 if not observation_id:
                     continue
                 if await asyncio.to_thread(self._index.get, "observations", observation_id) is None:
-                    await self.save(Observation.from_dict(payload))
-        indexed_trigram_ids = await asyncio.to_thread(
-            self._index.observation_ids_with_trigrams
-        )
+                    await self._index_observation(Observation.from_dict(payload))
+        indexed_trigram_ids = await asyncio.to_thread(self._index.observation_ids_with_trigrams)
+        deferred = {row["id"] for row in self._pending_text()}
         for payload in payloads:
             observation_id = str(payload.get("id") or "")
             raw_content = str(payload.get("raw_content") or "")
             if (
                 observation_id
+                and observation_id not in deferred
                 and observation_id not in indexed_trigram_ids
                 and raw_content
             ):
@@ -179,12 +178,46 @@ class LocalVerbatimStore:
         return f"verbatim/{observation_id}.json"
 
     async def save(self, observation: Observation) -> str:
-        """Save an observation — blob to JSON, metadata to SQLite."""
-        # Write raw_content blob
+        """Persist the observation and keep lists current even without text indexing."""
         blob_path = self._blob_path(observation.id)
         blob_path.write_text(json.dumps(observation.to_dict(), indent=2, default=str))
 
-        # Index metadata for search
+        await self._index_observation(observation, defer=self._defer_text_index)
+        return observation.id
+
+    def _pending_text(self, project_name: str | None = None) -> builtins.list[dict]:
+        where = "text_pending=1 AND compacted=0"
+        params = ()
+        if project_name:
+            where += " AND metadata LIKE ?"
+            params = (self._project_metadata_pattern(project_name),)
+        return self._index.list("observations", where, params, order_by="id", limit=None)
+
+    async def _ensure_text_index(self, project_name: str | None) -> None:
+        if self._needs_backfill:
+            # A manual reader may also encounter older, unindexed migrations.
+            await self.init_runtime()
+            self._needs_backfill = False
+        # A long-lived reader can see a newer revision from another Agent.
+        for row in self._pending_text(project_name):
+            observation = await self.get(row["id"])
+            if observation is None:
+                raise ValueError("deferred observation is no longer readable")
+            if not observation.compacted:
+                await self._index_observation(observation)
+
+    async def _index_observation(self, observation: Observation, *, defer: bool = False) -> None:
+        """Index a saved observation without reserializing its canonical payload."""
+        if defer:
+            # Revisions reuse IDs. Retire old postings and embeddings immediately.
+            await asyncio.to_thread(self._index.delete, "observations", observation.id)
+        if defer or observation.compacted:
+            await asyncio.to_thread(self._index.delete_observation_trigrams, observation.id)
+        else:
+            # Do not clear text_pending until the exact postings are available.
+            await asyncio.to_thread(
+                self._index.replace_observation_trigrams, observation.id, observation.raw_content,
+            )
         await asyncio.to_thread(
             self._index.upsert,
             "observations",
@@ -193,24 +226,16 @@ class LocalVerbatimStore:
                 "session_id": observation.session_id,
                 "client": observation.client,
                 "content_type": observation.content_type,
-                "raw_content": _normalize_observation_search_text(observation.raw_content),
+                "raw_content": "" if defer else _normalize_observation_search_text(observation.raw_content),
+                "text_pending": int(defer and not observation.compacted),
                 "timestamp": observation.timestamp,
                 "tags": observation.tags,
                 "metadata": observation.metadata,
                 "compacted": observation.compacted,
             },
         )
-        if observation.compacted:
-            await asyncio.to_thread(
-                self._index.delete_observation_trigrams,
-                observation.id,
-            )
-        else:
-            await asyncio.to_thread(
-                self._index.replace_observation_trigrams,
-                observation.id,
-                observation.raw_content,
-            )
+        if defer or observation.compacted:
+            return
 
         # Persist embedding vector (v1.6.2)
         try:
@@ -226,8 +251,6 @@ class LocalVerbatimStore:
         except Exception:
             # Embedding persistence is best-effort, don't fail the save
             pass
-
-        return observation.id
 
     async def get(self, id: str) -> Observation | None:
         """Get by id — read blob, then enrich with SQLite metadata."""
@@ -281,6 +304,7 @@ class LocalVerbatimStore:
         as_of: datetime | None = None,
     ) -> builtins.list[Observation]:
         """Full-text search observations, optionally filtered by session_id or project_name."""
+        await self._ensure_text_index(project_name)
         extra_where_parts = ["COALESCE(compacted, 0) = 0"]
         extra_params: tuple = ()
 
@@ -354,6 +378,7 @@ class LocalVerbatimStore:
     ) -> builtins.list[RegexObservationMatch]:
         """Search raw observation text by regex using trigram candidate pruning."""
         compiled = re.compile(pattern, flags)
+        await self._ensure_text_index(project_name)
         literal = _longest_literal_fragment(pattern)
         trigrams = _trigrams(literal) if literal else set()
         candidate_limit = None if limit is None else max(limit * 20, 100)
@@ -498,9 +523,14 @@ class LocalVerbatimStore:
         """Compare canonical content identity with the active trigram generation."""
 
         records, source_generation, source_id_hash = self._exact_source_snapshot()
+        actual_indexed_ids = self._index.observation_ids_with_trigrams()
+        # A deliberate metadata-only row has no postings to validate until
+        # requested. An explicit full rebuild can already have published them.
+        deferred = {row["id"] for row in self._pending_text()} - actual_indexed_ids
         expected_postings = [
             (ngram, observation_id)
             for observation_id, raw_content, _ in records
+            if observation_id not in deferred
             for ngram in sorted(_observation_trigrams(raw_content))
         ]
         expected_indexed_ids = {observation_id for _, observation_id in expected_postings}
@@ -508,7 +538,6 @@ class LocalVerbatimStore:
         expected_postings_hash = self._index.stable_trigram_postings_hash(
             expected_postings
         )
-        actual_indexed_ids = self._index.observation_ids_with_trigrams()
         physical = self._index.observation_trigram_identity()
         manifest = self._index.validate_index_generation(
             "trigram:observations",
@@ -566,6 +595,7 @@ class LocalVerbatimStore:
             "manifest": manifest,
             "source_generation": source_generation,
             "source_row_count": len(records),
+            "deferred_count": len(deferred),
             "expected_indexed_count": len(expected_indexed_ids),
             "actual_indexed_count": len(actual_indexed_ids),
             "expected_posting_count": expected_posting_count,

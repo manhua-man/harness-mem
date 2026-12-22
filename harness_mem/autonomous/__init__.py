@@ -1,11 +1,6 @@
-"""Autonomous semantic distillation driven by the current host CLI."""
+"""Load host execution only when a caller requests it."""
 
-from harness_mem.autonomous.provider import ProviderError
-from harness_mem.autonomous.worker import (
-    autonomous_receipt_path,
-    read_autonomous_receipt,
-    run_autonomous_distill_batch,
-)
+from importlib import import_module
 
 __all__ = [
     "ProviderError",
@@ -13,3 +8,10 @@ __all__ = [
     "read_autonomous_receipt",
     "run_autonomous_distill_batch",
 ]
+
+
+def __getattr__(name: str):
+    if name not in __all__:
+        raise AttributeError(name)
+    module = ".provider" if name == "ProviderError" else ".worker"
+    return getattr(import_module(module, __name__), name)

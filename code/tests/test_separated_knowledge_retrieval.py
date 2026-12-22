@@ -262,6 +262,7 @@ def test_separated_knowledge_search_is_current_only_and_clean(
             "project_name": "demo",
             "title": entries[0].title,
             "statement": entries[0].statement,
+            "source": {"kind": "repository"},
         }]
     finally:
         _run(backend.close())

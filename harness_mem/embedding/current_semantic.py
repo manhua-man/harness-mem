@@ -160,6 +160,7 @@ class _Encoder:
 def semantic_discovery(
     documents: list[tuple[str, str]], *, query: str, task_context: str, namespace: str,
     minimum_score: float | None = None,
+    candidate_scores: dict[str, float] | None = None,
 ) -> SemanticResult:
     """Rank all supplied current identities; unavailable never means no match.
 
@@ -222,6 +223,11 @@ def semantic_discovery(
             scores = [(key, float((current[key][1] @ query_vectors.T).max())) for key, _ in documents]
             ordered = [key for key, score in sorted(scores, key=lambda item: (-item[1], item[0]))
                        if minimum_score is None or score >= minimum_score]
+            # Search can compare neighbors from this encoding without a
+            # second inference. Never put query scores in the document cache.
+            if candidate_scores is not None:
+                candidate_scores.update((key, score) for key, score in scores
+                                        if minimum_score is None or score >= minimum_score)
             metrics = {"documents": len(documents), "encoded_documents": len(missing),
                        "document_windows": sum(len(value[1]) for value in current.values()),
                        "query_windows": len(query_vectors),

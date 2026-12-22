@@ -86,7 +86,7 @@ def test_readback_event_requires_current_entry_and_search_match(tmp_path, monkey
     from harness_mem.mcp import distill_handlers
     import harness_mem.read_knowledge as reads
 
-    entry = SimpleNamespace(id="knowledge-1", statement="fixture fact")
+    entry = SimpleNamespace(id="knowledge-1", statement="fixture fact", effective_project="fixture")
     store = SimpleNamespace(get_entry=AsyncMock(return_value=entry))
     backend = SimpleNamespace(structured_store=SimpleNamespace(knowledge_store=store))
     summary = {"promoted": 1, "points": [{"disposition": "add",
@@ -100,6 +100,11 @@ def test_readback_event_requires_current_entry_and_search_match(tmp_path, monkey
         assert error == "promotion_write_unreadable"
         assert load_run_events(tmp_path)[0] == []
         search.return_value = [entry]
+        entry.effective_project = "wrong-owner"
+        assert asyncio.run(distill_handlers._promotion_commit_error(
+            backend, project_name="fixture", promotion_summary=summary)) == "promotion_write_unreadable"
+        assert load_run_events(tmp_path)[0] == []
+        entry.effective_project = "fixture"
         assert asyncio.run(distill_handlers._promotion_commit_error(
             backend, project_name="fixture", promotion_summary=summary)) is None
     events, _ = load_run_events(tmp_path)
@@ -426,3 +431,23 @@ def test_debug_events_json_stops_after_terminal_event(
     lines = [line for line in capsys.readouterr().out.splitlines() if line]
     assert len(lines) == 5
     assert json.loads(lines[-1])["status"] == "completed"
+
+
+def test_debug_source_dump_reads_frozen_ranges_only_on_request(tmp_path):
+    from contextlib import closing
+    from harness_mem.storage.transcript_store import TranscriptStore
+    from test_transcript_store import _snapshot
+
+    text = "Frozen 原文 across multiple chunks.\n" * 3
+    source, chunks = _snapshot(text)
+    with closing(TranscriptStore(tmp_path, compact_chunks=True)) as ledger:
+        ledger.save_snapshot(source, chunks)
+        job = ledger.enqueue_distill_job(source.id)
+
+    debugger = _load_debugger()
+    _, _, hidden = debugger._sqlite_snapshots(tmp_path, project_name=None, job_id=job.id)
+    assert not hidden
+    _, _, visible = debugger._sqlite_snapshots(
+        tmp_path, project_name=None, job_id=job.id, include_source=True,
+    )
+    assert "".join(chunk["raw_content"] for chunk in visible) == text

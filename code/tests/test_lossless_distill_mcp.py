@@ -1682,14 +1682,8 @@ def test_semantic_evidence_mode_keeps_raw_audit_and_reduces_agent_payload(
         assert evidence["output_tokens"] <= evidence["budget_tokens"]
         serialized_tokens, _tokenizer, _serialized_chars = serialized_result_tokens(packet)
         assert serialized_tokens < 3000
-        # The ready-to-finalize contract has a fixed cost independent of raw size.
-        # Keep the compression check on the packet carrying source evidence and
-        # the token cap above on the complete response sent to the agent.
-        contract = packet["finalize_contract"]
-        assert contract["method"] == "finish"
-        assert contract["args_template"]["job_id"] == result.distill_job_id
-        evidence_packet = {key: value for key, value in packet.items() if key != "finalize_contract"}
-        _tokens, _tokenizer, evidence_packet_chars = serialized_result_tokens(evidence_packet)
+        assert "finalize_contract" not in packet
+        _tokens, _tokenizer, evidence_packet_chars = serialized_result_tokens(packet)
         assert evidence_packet_chars < len(source_text) * 0.01
         assert "response_budget" not in packet
         windows = packet["semantic_decision_exchanges"]

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
@@ -80,18 +80,21 @@ class KnowledgeStore:
         project_name: str | None,
         *,
         project_root: object | None = None,
+        by_owner: bool = False,
     ) -> list[KnowledgeEntry]:
-        """Read current entries in project order, optionally filtered in storage."""
+        """Internal callers use the physical project for source and job checks."""
         del project_root
+        payloads = (self._store.list_owned_knowledge(project_name) if by_owner and project_name is not None
+                    else self._store.list_record_payloads("knowledge_entries", project_name=project_name))
         return sorted(
-            (
-                KnowledgeEntry.from_dict(payload)
-                for payload in self._store.list_record_payloads(
-                    "knowledge_entries", project_name=project_name
-                )
-            ),
-            key=lambda entry: (entry.project_name, entry.module_path, entry.title, entry.id),
+            (KnowledgeEntry.from_dict(payload) for payload in payloads),
+            key=lambda entry: (entry.effective_project if by_owner else entry.project_name,
+                               entry.module_path, entry.title, entry.id),
         )
+
+    async def list_owned_entries(self, project_name: str | None) -> list[KnowledgeEntry]:
+        """Read a knowledge owner's entries across their original source projects."""
+        return await self.list_entries(project_name, by_owner=True)
 
     async def known_projects(self) -> list[str]:
         return sorted(
@@ -111,6 +114,24 @@ class KnowledgeStore:
             ),
             key=lambda source: (source.source_kind, source.locator, source.id),
         )
+
+    async def source_kinds_by_entry(self, entries: Sequence[KnowledgeEntry]) -> dict[str, tuple[str, ...]]:
+        """Read provenance once for a selection, without opening the original evidence."""
+        wanted = {entry.id: entry.project_name for entry in entries if entry.source_report is None}
+        if not wanted:
+            return {}
+        projects = set(wanted.values())
+        project = projects.pop() if len(projects) == 1 else None
+        return self.group_source_kinds(wanted, self._store.list_record_payloads("knowledge_sources", project_name=project))
+
+    @staticmethod
+    def group_source_kinds(wanted: Mapping[str, str], rows: Iterable[Mapping]) -> dict[str, tuple[str, ...]]:
+        kinds: dict[str, set[str]] = {}
+        for row in rows:
+            identity = row.get("knowledge_id")
+            if identity in wanted and row.get("project_name") == wanted[identity] and row.get("source_kind"):
+                kinds.setdefault(identity, set()).add(row["source_kind"])
+        return {identity: tuple(sorted(values)) for identity, values in kinds.items()}
 
     async def render_markdown(
         self,
@@ -318,6 +339,8 @@ class KnowledgeStore:
         for entry in added_entries:
             if entry.project_name != project_name:
                 raise ValueError("knowledge change output crosses projects")
+            if any(old.effective_project != entry.effective_project for old in predecessor_entries):
+                raise ValueError("a replacement cannot change knowledge ownership")
             if not source_refs_by_entry.get(entry.id):
                 raise ValueError("knowledge write requires a real source reference")
             refs = source_refs_by_entry[entry.id]
@@ -520,6 +543,8 @@ class KnowledgeStore:
         sources = await self.list_sources(current.id)
         operations: list[dict] = []
         for retained in retained_entries:
+            if retained.effective_project != current.effective_project:
+                raise ValueError("a consolidation cannot cross knowledge owners")
             retained_sha = self._store.record_payload_sha256("knowledge_entries", retained.id)
             retained_current = await self.get_entry(retained.id, project_name=project_name)
             if retained_current is None or retained_current.to_dict() != retained.to_dict():

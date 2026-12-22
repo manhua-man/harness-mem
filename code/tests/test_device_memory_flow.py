@@ -134,15 +134,23 @@ def test_directory_is_not_required_to_remember_find_and_correct(device, tmp_path
     batch_id = packet["batch_id"]
     packet = tool_handlers.tool_prepare_session_distill(batch_id=batch_id)
     assert packet["success"] and packet["session_id"] == "b-corrected", packet
-    replacement = remember(backend, packet, corrected, disposition="replace", targets=[old])
-    assert replacement["knowledge_changes"][0]["change"] == "replaced", replacement
+    if context == "missing":
+        assert old["project_name"] == packet["project_name"] == "gone"
+        replacement = remember(backend, packet, corrected, disposition="replace", targets=[old])
+        assert replacement["knowledge_changes"][0]["change"] == "replaced", replacement
+    else:
+        assert old["project_name"].startswith("unassigned-")
+        assert packet["project_name"] != old["project_name"]
+        assert not packet["current_knowledge"]
+        replacement = remember(backend, packet, corrected)
+        assert replacement["knowledge_changes"][0]["change"] == "added", replacement
     complete = tool_handlers.tool_prepare_session_distill(batch_id=batch_id)
     assert complete["status"] == "completed", complete
     assert complete["progress"]["completed"] == 2
     assert complete["unfinished_work"] == []
-    assert tool_handlers.tool_search_memory(query="")["memories"] == [{
+    assert tool_handlers.tool_search_memory(query="", scope="project", project_name=packet["project_name"])["memories"] == [{
         "module": ["Preferences"], "title": "Fictional retention preference", "statement": corrected,
-        "project_name": "global",
+        "source": {"kind": "user_statement", "speaker": "user"},
     }]
     assert all(path.read_bytes() == content for path, content in originals.items())
     for result in (added, replacement):
@@ -152,23 +160,24 @@ def test_directory_is_not_required_to_remember_find_and_correct(device, tmp_path
     assert all(job.manual_only and job.retain_source for job in backend.transcript_store.list_distill_jobs())
 
 
-def test_batch_prepare_and_resume_read_current_classification(device):
+def test_batch_prepare_and_resume_read_current_classification(device, tmp_path):
     backend, write = device
     original = "For the Iris archive, retain independent verification of the book titles."
-    write("archive-baseline", original)
+    roots = [tmp_path / "iris"]
+    write("archive-baseline", original, roots=roots)
     before = tool_handlers.tool_prepare_session_distill(
         session_id="archive-baseline", client="codex", scope="all",
     )
     remember(backend, before, original)
 
     note = "For the Iris archive, record the book title as written and verify it independently."
-    write("followup-first", note)
-    write("followup-second", "For the Iris archive, show the verified book title in the reading list.")
+    write("followup-first", note, roots=roots)
+    write("followup-second", "For the Iris archive, show the verified book title in the reading list.", roots=roots)
     inventory = tool_inspect_sessions(clients=["codex"])
     selection = [row for row in inventory["sessions"] if row["session_id"].startswith("followup-")]
     first = tool_handlers.tool_prepare_session_distill(scope="all", batch_sessions=selection)
     assert first["current_module_catalog"] == {
-        "project_name": "global", "paths": [["Preferences"]], "truncated": False,
+        "project_name": "iris", "paths": [["Preferences"]], "truncated": False,
     }
     assert any(row["statement"] == original and row["module"] == ["Preferences"]
                for row in first["current_knowledge"])
@@ -211,7 +220,7 @@ def test_manual_review_binds_original_message_and_condition_before_write(device)
 
     def finalize(evidence):
         return tool_handlers.tool_finalize_session_distill(
-            "global", packet["distill_job_id"], review,
+            packet["project_name"], packet["distill_job_id"], review,
             memory_points=[{**point, "review": {**point["review"], "evidence": evidence}}],
         )
 
@@ -223,7 +232,7 @@ def test_manual_review_binds_original_message_and_condition_before_write(device)
     result = finalize([claim, prerequisite])
     assert result["success"] and result["readback_verified"], result
     store = backend.structured_store.knowledge_store
-    entry, = asyncio.run(store.list_entries(project_name="global"))
+    entry, = asyncio.run(store.list_entries(project_name=packet["project_name"]))
     source, = asyncio.run(store.list_sources(entry.id))
     assert source.content_sha256 == exchange["content_sha256"]
     assert [binding.target for binding in source.bindings] == ["claim", "condition"]
@@ -233,9 +242,10 @@ def test_manual_review_binds_original_message_and_condition_before_write(device)
     assert "bindings" not in tool_handlers.tool_search_memory(query="")["memories"][0]
 
 
-def test_cited_workflow_reports_missing_later_step_before_staging(device):
+def test_cited_workflow_requires_the_explicit_later_step_before_staging(device):
     _, write = device
     exact = "First verify the native backup checksum and then reopen the retained notes."
+    step = "reopen the retained notes"
     write("source-workflow", exact)
     packet = tool_handlers.tool_prepare_session_distill(
         session_id="source-workflow", client="codex", scope="all",
@@ -249,8 +259,9 @@ def test_cited_workflow_reports_missing_later_step_before_staging(device):
                                "role": "user", "content_sha256": exchange["content_sha256"]}],
         "review": {"support": "supported", "use": "standing_decision",
                    "reason": "The user gave the repeatable backup workflow.",
-                   "conditions": [], "undecided_state": None, "evidence": [
+                   "conditions": [step], "undecided_state": None, "evidence": [
                        {"target": "claim", "ref": 1, "message_index": 1, "quote": exact},
+                       {"target": "condition", "ref": 1, "message_index": 1, "condition": step, "quote": step},
                    ]},
     }
     review = {"session_summary": "Read the maintenance workflow in the source.",
@@ -258,15 +269,13 @@ def test_cited_workflow_reports_missing_later_step_before_staging(device):
               "last_turn_status": "answered", "contradictions": [], "unfinished_work": [],
               "evidence_status": "answered", "promotion_decision": "promote"}
     refused = tool_handlers.tool_finalize_session_distill(
-        "global", packet["distill_job_id"], review, memory_points=[point],
+        packet["project_name"], packet["distill_job_id"], review, memory_points=[point],
     )
-    assert refused["error"] == "source_conditions_need_review", refused
-    assert refused["condition_checks"][0]["kind"] == "operational_detail"
-    assert "reopen the retained notes" in refused["condition_checks"][0]["condition"]
+    assert "conditions must be present" in refused["error"], refused
     assert tool_handlers.tool_search_memory(query="")["memories"] == []
     point["content"] = exact
     accepted = tool_handlers.tool_finalize_session_distill(
-        "global", packet["distill_job_id"], review, memory_points=[point],
+        packet["project_name"], packet["distill_job_id"], review, memory_points=[point],
     )
     assert accepted["success"] and accepted["readback_verified"], accepted
 
@@ -373,4 +382,4 @@ def test_ledger_device_batch_and_bound_resume_cannot_bypass_local_exclusion(devi
     assert not resumed["success"] and resumed["status"] == "stopped", resumed
     assert "fictional-ledger-secret" not in json.dumps(resumed)
     assert backend.transcript_store.get_distill_job(original["distill_job_id"]).to_dict() == job_before
-    assert asyncio.run(backend.structured_store.knowledge_store.list_entries("global")) == []
+    assert asyncio.run(backend.structured_store.knowledge_store.list_entries(None)) == []

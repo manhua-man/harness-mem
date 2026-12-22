@@ -6,9 +6,8 @@ There is no session-count cap. States describe orchestration only: active,
 paused, or stopped for a batch; selected, bound or failed for a reference.
 Paused is a user hold. Stopped is an integrity hold and cannot be toggled back
 to active. Failures remain until explicit retry on an active batch. Loading a
-legacy active or stopped manifest does not rewrite it. The caller compares the
-frozen runtime fingerprint before resuming work; this store does not inspect
-running code.
+legacy active or stopped manifest does not rewrite it. The runtime marker is diagnostic only. Source revision and job
+bindings determine whether an operation may continue.
 """
 
 from __future__ import annotations
@@ -192,7 +191,7 @@ class ManualBatchStore:
         payload = json.loads(self._path(batch_id).read_text(encoding="utf-8"))
         name, root = _scope(payload.get("project_name"), payload.get("project_root"), scope=payload.get("scope", "project"))
         # Reuse every existing manifest validation, not an unvalidated header.
-        self.load(batch_id, name, root)
+        self._validated(payload, batch_id, name, root)
         return name, Path(root) if root else None
 
     def list_batches(self, *, project_root: str | None = None,
@@ -225,7 +224,7 @@ class ManualBatchStore:
             name, root = _scope(header.get("project_name"), header.get("project_root"), scope=scope)
             if root != wanted_root or project_name is not None and name != project_name:
                 continue
-            found.append(self.load(path.stem, name, root))
+            found.append(self._validated(header, path.stem, name, root))
         return found
 
     def owns_job(self, job: SessionDistillJob, revision: TranscriptSourceRevision | None) -> bool:
@@ -238,53 +237,48 @@ class ManualBatchStore:
         selected. Legacy manifests are read, not rewritten.
         """
 
-        if not self.root.exists():
-            return bool(job.manual_only)
-        covered = False
         narrowed = False
-        for path in sorted(self.root.glob("*.json")):
-            if path.is_symlink():
-                raise ValueError("manual batch manifest must not redirect")
-            header = json.loads(path.read_text(encoding="utf-8"))
-            device_scope = header.get("scope") == "all"
-            if not device_scope and (header.get("project_name") != job.project_name
-                    or _scope(job.project_name, header.get("project_root", ""))[1]
-                    != _scope(job.project_name, job.project_root)[1]):
-                continue
-            manifest = self.load(path.stem, header["project_name"] if device_scope else job.project_name,
-                                 "" if device_scope else job.project_root)
+        for manifest in self._job_manifests(job):
             if job.id in manifest["bindings"].values():
                 return True
-            claim = _batch_claim(manifest, job, revision, device_scope=device_scope)
-            covered = covered or claim == "covered"
-            narrowed = narrowed or claim == "narrowed"
-        if covered:
-            return True
+            claim = _batch_claim(manifest, job, revision, device_scope=manifest.get("scope") == "all")
+            if claim == "covered":
+                return True
+            narrowed |= claim == "narrowed"
         return bool(job.manual_only) and not narrowed
 
-    def owning_pause(self, job: SessionDistillJob, revision: TranscriptSourceRevision | None) -> bool:
-        """True when a paused manifest still covers this job's selected revision."""
-
-        if not self.root.exists():
-            return False
+    def _job_manifests(self, job: SessionDistillJob, *, bound_or_paused: bool = False) -> Iterator[dict]:
+        """Read each applicable manifest once. Never reuse it across operations."""
         for path in sorted(self.root.glob("*.json")):
-            if path.is_symlink():
-                raise ValueError("manual batch manifest must not redirect")
-            header = json.loads(path.read_text(encoding="utf-8"))
-            if header.get("state") != "paused":
+            header = json.loads(self._path(path.stem).read_text(encoding="utf-8"))
+            if not isinstance(header, dict):
+                raise ValueError("invalid manifest schema")
+            device = header.get("scope") == "all"
+            if not device and (header.get("project_name") != job.project_name
+                               or _scope(job.project_name, header.get("project_root", ""))[1]
+                               != _scope(job.project_name, job.project_root)[1]):
                 continue
-            device_scope = header.get("scope") == "all"
-            if not device_scope and (header.get("project_name") != job.project_name
-                    or _scope(job.project_name, header.get("project_root", ""))[1]
-                    != _scope(job.project_name, job.project_root)[1]):
+            if (bound_or_paused and header.get("state") != "paused"
+                    and job.id not in (header.get("bindings") or {}).values()):
                 continue
-            manifest = self.load(path.stem, header["project_name"] if device_scope else job.project_name,
-                                 "" if device_scope else job.project_root)
-            if job.id in manifest["bindings"].values():
-                return True
-            if _batch_claim(manifest, job, revision, device_scope=device_scope) == "covered":
-                return True
-        return False
+            yield self._validated(header, path.stem, header["project_name"] if device else job.project_name,
+                                  "" if device else job.project_root)
+
+    def bindings_and_pause(self, job: SessionDistillJob, revision: TranscriptSourceRevision | None):
+        """A paused selection may cover this revision even before it is bound."""
+        bindings = []
+        paused = False
+        for manifest in self._job_manifests(job, bound_or_paused=True):
+            refs = [ref for ref, identity in manifest["bindings"].items() if identity == job.id]
+            bindings.extend((self, manifest, ref) for ref in refs)
+            if manifest["state"] == "paused" and (refs or _batch_claim(
+                manifest, job, revision, device_scope=manifest.get("scope") == "all"
+            ) == "covered"):
+                paused = True
+        return bindings, paused
+
+    def owning_pause(self, job: SessionDistillJob, revision: TranscriptSourceRevision | None) -> bool:
+        return self.bindings_and_pause(job, revision)[1]
 
     def create(self, project_name: str, project_root: str, sessions: list[dict],
                runtime_fingerprint: str | None = None,
@@ -317,6 +311,10 @@ class ManualBatchStore:
 
     def load(self, batch_id: str, project_name: str, project_root: str) -> dict:
         payload = json.loads(self._path(batch_id).read_text(encoding="utf-8"))
+        return self._validated(payload, batch_id, project_name, project_root)
+
+    @staticmethod
+    def _validated(payload: dict, batch_id: str, project_name: str, project_root: str) -> dict:
         if not isinstance(payload, dict):
             raise ValueError("invalid manifest schema")
         device_scope = payload.get("version") == 2 and payload.get("scope") == "all"
@@ -428,6 +426,21 @@ class ManualBatchStore:
             if payload["state"] != target and payload["state"] in {"active", "paused"}:
                 payload["state"] = target
                 self._write(path, payload)
+            return payload
+
+    def retry_verified_handoff(self, checked: dict) -> dict:
+        """An explicit retry may clear only the exact stop inspected by the caller."""
+        path = self._path(checked["batch_id"])
+        with self._locked(path):
+            payload = self.load(checked["batch_id"], checked["project_name"], checked["project_root"])
+            reasons = set(payload["failures"].values())
+            if (payload != checked or payload["state"] != "stopped"
+                    or "completed_job_needs_verification" not in reasons
+                    or reasons - {"completed_job_needs_verification", "selected_source_unreadable"}):
+                raise ValueError("batch_stopped")
+            payload["state"] = "active"
+            payload["failures"] = {}
+            self._write(path, payload)
             return payload
 
     def retry_failures(self, batch_id: str, project_name: str, project_root: str) -> dict:

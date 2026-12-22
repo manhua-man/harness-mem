@@ -45,6 +45,8 @@ class PromotedKnowledgeItem(BaseModel):
     fact: str = Field(min_length=1)
     kind: str = Field(min_length=1, max_length=80)
     category: str = Field(min_length=1, max_length=160)
+    project_name: str | None = Field(default=None, min_length=1)
+    source: dict[str, str] | None = None
 
     model_config = {"extra": "forbid"}
 
@@ -80,7 +82,13 @@ class AnswerPacket(BaseModel):
     model_config = {"extra": "forbid"}
 
     def to_dict(self) -> dict:
-        return self.model_dump(mode="json")
+        packet = self.model_dump(mode="json")
+        for item in packet["promoted_items"]:
+            if item["project_name"] is None:
+                del item["project_name"]
+            if item["source"] is None:
+                del item["source"]
+        return packet
 
 
 class ZeroCandidateExchangeRef(BaseModel):

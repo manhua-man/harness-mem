@@ -1,4 +1,3 @@
-from hashlib import sha256
 import json
 
 import pytest
@@ -25,7 +24,7 @@ def test_retry_after_native_binding_failed_owns_its_checkpoints(manual_fixture, 
 
     with monkeypatch.context() as patch:
         patch.setattr(manual_distill, "persist_inspected_session", fail_binding)
-        failed = agent.prepare(sessions=rows, **scope)
+        failed = agent.open(sessions=rows, **scope)
     assert failed["error"] == "selected_native_binding_failed"
     store = ManualBatchStore(backend.data_dir)
     scope_name, scope_root = store.read_scope(failed["batch_id"])
@@ -39,17 +38,16 @@ def test_retry_after_native_binding_failed_owns_its_checkpoints(manual_fixture, 
         store.bind_job(propagated["batch_id"], scope_name, str(scope_root), ref, old_job)
         store.record_failure(propagated["batch_id"], scope_name, str(scope_root), ref,
                              "manual_batch_stopped", stop_batch=True)
-    retry = agent.prepare(sessions=rows, **scope)
+    retry = agent.open(sessions=rows, **scope)
     assert retry["success"], retry
-    job_id = retry["distill_job_id"]
+    job_id = retry["page"].rsplit(":", 2)[1]
     assert job_id != old_job
-    chunk, = retry["chunks"]
-    receipt = agent.checkpoint(job_id, chunk["chunk_id"], retry["lease_owner"], {"summary": "Reviewed the source."})
-    assert receipt["completed_chunk_count"] == 1
-    assert agent.prepare(batch_id=retry["batch_id"])["distill_job_id"] == job_id
+    receipt = agent.save(retry, [], outcome="Reviewed the source.")
+    assert receipt["success"], receipt
+    assert agent.open(batch_id=retry["batch_id"])["status"] == "completed"
     with pytest.raises(ValueError, match="manual_batch_stopped"):
-        agent.checkpoint(old_job, chunk["chunk_id"], retry["lease_owner"], {"summary": "stale"})
-    assert agent.prepare(batch_id=failed["batch_id"], retry_failures=True)["error"] == "batch_stopped"
+        agent.save(f'{failed["batch_id"]}:{old_job}:0', [], outcome="stale")
+    assert agent.open(batch_id=failed["batch_id"], retry_failures=True)["error"] == "batch_stopped"
     assert store.load(failed["batch_id"], scope_name, str(scope_root or "")) == original
 
 
@@ -67,27 +65,24 @@ def test_default_manual_reading_resumes_from_the_next_complete_chunk(manual_fixt
                 }))
     agent = Distill(backend.data_dir)
     inventory = agent.sessions(project_root=str(root), clients=["cursor"])
-    packet = agent.prepare(sessions=inventory["sessions"], project_root=str(root))
-    assert packet["success"] and packet["expected_chunk_count"] >= 4, packet
-    batch_id, job_id = packet["batch_id"], packet["distill_job_id"]
+    packet = agent.open(sessions=inventory["sessions"], project_root=str(root))
+    assert packet["success"] and packet["total"] >= 4, packet
+    batch_id = packet["batch_id"]
     pages = []
-    while packet.get("chunks"):
-        row, = packet["chunks"]
-        assert row["chunk_index"] == len(pages)
-        page = row["raw_content"]
-        assert len(page) == row["char_end"] - row["char_start"]
-        assert sha256(page.encode()).hexdigest() == row["content_sha256"]
-        pages.append(page)
-        receipt = agent.checkpoint(job_id, row["chunk_id"], packet["lease_owner"], {"page": len(pages)})
-        assert receipt["completed_chunk_count"] == len(pages)
+    while True:
+        assert packet["number"] == len(pages) + 1
+        pages.append(packet["text"])
+        if packet["last"]:
+            break
+        packet = agent.advance(packet, note=f"Read page {len(pages)}")
         if len(pages) == 1:
-            assert agent.prepare(batch_id=batch_id, pause=True)["paused"]
+            assert agent.open(batch_id=batch_id, pause=True)["paused"]
             agent = Distill(backend.data_dir)
-            assert agent.prepare(batch_id=batch_id)["paused"]
-            packet = agent.prepare(batch_id=batch_id, continue_batch=True)
+            assert agent.open(batch_id=batch_id)["paused"]
+            packet = agent.open(batch_id=batch_id, continue_batch=True)
         else:
-            packet = agent.prepare(batch_id=batch_id)
-        assert packet["success"] and packet["distill_job_id"] == job_id
-    assert packet["distill_status"] == "reviewing"
+            packet = agent.open(batch_id=batch_id)
+        assert packet["success"] and packet["batch_id"] == batch_id, packet
     assert "".join(pages).encode("utf-8") == path.read_bytes()
-    assert [item["result"]["page"] for item in packet["chunk_results"]] == list(range(1, len(pages) + 1))
+    assert packet["reading_notes"] == [f"Read page {i}" for i in range(1, len(pages))]
+    assert agent.save(packet, [], outcome="Reviewed the complete history.")["success"]

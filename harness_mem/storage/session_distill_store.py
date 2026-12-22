@@ -31,6 +31,7 @@ class SessionDistillStore:
         lock: threading.RLock,
         *,
         get_source: Callable[[str], TranscriptSource | None],
+        get_chunk: Callable[[str], TranscriptChunk | None],
         reconstruct: Callable[..., str],
         manual_job_check: Callable[[SessionDistillJob], bool] | None = None,
         paused_batch_check: Callable[[SessionDistillJob], bool] | None = None,
@@ -38,6 +39,7 @@ class SessionDistillStore:
         self._conn = connection
         self._lock = lock
         self._get_source = get_source
+        self._get_chunk_locked = get_chunk
         self._reconstruct = reconstruct
         self._manual_job_check = manual_job_check or (lambda job: job.manual_only)
         self._paused_batch_check = paused_batch_check or (lambda job: False)
@@ -757,6 +759,7 @@ class SessionDistillStore:
         limit: int | None = 1,
         lease_seconds: int = 300,
         execution_source: str = "interactive_agent",
+        expected_chunk_id: str | None = None,
     ) -> List[tuple[TranscriptChunk, DistillChunkCheckpoint]]:
         """Atomically claim pending chunks and reclaim expired leases."""
 
@@ -802,6 +805,11 @@ class SessionDistillStore:
                 for checkpoint in checkpoints:
                     if checkpoint.status in {"pending", "retryable"}:
                         eligible.append(checkpoint)
+                if expected_chunk_id is not None:
+                    first = next((row for row in checkpoints if row.status != "completed"), None)
+                    if limit != 1 or not eligible or eligible[0] is not first or first.chunk_id != expected_chunk_id:
+                        self._conn.rollback()
+                        return []
                 selected = eligible if limit is None else eligible[: max(1, limit)]
                 for checkpoint in selected:
                     checkpoint.status = "processing"
@@ -1214,15 +1222,6 @@ class SessionDistillStore:
         if row is None:
             return None
         return SessionDistillJob.from_dict(json.loads(row["data"]))
-
-    def _get_chunk_locked(self, chunk_id: str) -> TranscriptChunk | None:
-        row = self._conn.execute(
-            "SELECT data FROM transcript_chunks WHERE id = ?",
-            (chunk_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        return TranscriptChunk.from_dict(json.loads(row["data"]))
 
     def _recover_expired_checkpoints_locked(
         self,

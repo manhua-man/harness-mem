@@ -38,13 +38,11 @@ def test_report_boilerplate_does_not_create_matches_or_hide_source_boundary():
     assert by_complete_statement == [entry]
     assert by_displayed_statement == [entry]
     projected = project_memory_entries(found, include_project=True)[0]
-    assert projected["statement"] == report.readable_statement()
-    assert "助手记述" in projected["statement"]
-    assert "未独立核实" in projected["statement"]
-    assert "不能据此认定当前事实或用户授权" in projected["statement"]
-    assert projected["statement"].endswith(report.text)
-    assert report.period in projected["statement"]
-    assert "Source-scoped report" not in projected["statement"]
+    assert projected["statement"] == report.text
+    assert projected["title"] == "Session report"
+    assert projected["source"] == {"kind": "source_report", "speaker": "assistant",
+                                   "period": report.period, "scope": "account_only"}
+    assert asyncio.run(search_current_knowledge(backend, query=projected["statement"])) == [entry]
 
 
 def test_actual_report_text_can_still_match_attribution_words():
