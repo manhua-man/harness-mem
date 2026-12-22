@@ -27,15 +27,24 @@ def verify_installed(expected_version: str) -> None:
     if scripts != {"harness-mem-hook"} or find_spec("harness_mem.mcp.server") is not None:
         raise RuntimeError(f"Unexpected installed runtime entry points: {scripts}")
     skills = {path.as_posix(): path for path in pkg.files or [] if path.name == "SKILL.md"}
-    if set(skills) != {f".agents/skills/{name}/SKILL.md" for name in ("search", "distill")}:
+    operations = {
+        "codex-session-distill-to-memory": "distill",
+        "search-chat-history-and-recall-past-decisions": "search",
+    }
+    if set(skills) != {f".agents/skills/{name}/SKILL.md" for name in operations}:
         raise RuntimeError(f"Unexpected packaged skills: {list(skills)}")
-    for name, skill in skills.items():
-        operation = Path(name).parent.name
-        if f"from harness_mem.{operation} import " not in skill.read_text(encoding="utf-8"):
+    for name, operation in operations.items():
+        text = skills[f".agents/skills/{name}/SKILL.md"].read_text(encoding="utf-8")
+        if f"name: {name}" not in text.splitlines() or f"from harness_mem.{operation} import " not in text:
             raise RuntimeError(f"{name} does not describe the installed interface")
     inventory = Distill().sessions(clients=["codex"])
     if not inventory["success"] or inventory.get("sessions") or search("first use")["status"] != "empty":
         raise RuntimeError("Agent entry points are unavailable in the empty workspace")
+    history = search("first use", mode="history")
+    if history["status"] != "empty" or history["history"] or history["sessions_searched"] != 0:
+        raise RuntimeError("Expected empty Codex history in the isolated home")
+    if search("first use", mode="auto") != {**history, "knowledge_status": "empty"}:
+        raise RuntimeError("Automatic search did not fall back to Codex history")
     if transcript_bytes_revision(b"\xef\xbb\xbfuser:\r\nassistant:\x00\xff\n") != (
         "sha256:ff3a9081f301fcb0a6c45ccedcb26455caefce97d8a46da1cfab7e52b51c72a2"
     ):

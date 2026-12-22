@@ -1,6 +1,6 @@
 ---
-name: distill
-description: 用户要求整理已结束的讨论、保存有来源的知识、纠正旧决定或继续上次中断的整理时使用。
+name: codex-session-distill-to-memory
+description: 整理 Codex 等宿主中已结束的原始会话，把今后会用到的决定、理由、条件和例外保存到 harness-mem。用户说“整理上次对话”“把这次讨论记下来”、要求纠正旧决定或接着整理时使用。已有记忆的去重合并另行处理。
 ---
 
 # Distill

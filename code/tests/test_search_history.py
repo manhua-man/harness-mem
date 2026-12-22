@@ -1,0 +1,192 @@
+"""No user profile, host history or pre-existing store is needed for Search."""
+
+import json
+from pathlib import Path
+
+import pytest
+import zstandard
+
+from harness_mem.search import search
+from harness_mem.storage.canonical_store import canonical_store_path
+from test_global_memory_defaults import backend as backend, _seed
+
+
+@pytest.fixture(autouse=True)
+def isolate(tmp_path, monkeypatch):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setenv("HARNESS_MEM_DATA_DIR", str(tmp_path / "db"))
+    monkeypatch.setenv("CODEX_THREAD_ID", "active")
+
+
+def message(role, text, turn="turn1"):
+    content = {"type": "input_text" if role == "user" else "output_text", "text": text}
+    return {"type": "response_item", "payload": {"type": "message", "role": role,
+            "turn_id": turn, "content": [content]}}
+
+
+def rollout(tmp, sid, question, answer="OK", *, archived=False, compressed=False,
+            project="orchard", extra=(), source="cli"):
+    root = tmp / project
+    root.mkdir(parents=True, exist_ok=True)
+    rows = [
+        {"type": "session_meta", "payload": {"id": sid, "source": source, "cwd": str(root),
+         "timestamp": "2026-10-22T16:00:00Z"}},
+        message("user", question), message("assistant", answer), *extra,
+    ]
+    folder = "archived_sessions" if archived else "sessions/2026/10/22"
+    path = tmp / "codex" / folder / f"rollout-{sid}.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = b"".join((json.dumps(item, ensure_ascii=not archived) + "\n").encode() for item in rows)
+    if compressed:
+        data = zstandard.ZstdCompressor().compress(data)
+        path = path.with_suffix(".jsonl.zst")
+    path.write_bytes(data)
+    return path
+
+
+def snapshot(root):
+    return {f.relative_to(root): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
+def test_direct_native_recall_without_distill_or_writes(tmp_path):
+    rollout(tmp_path, "june", "双货币系统怎么设计？", "工坊币用来强化。")
+    rollout(tmp_path, "may", "请继续。", "双货币系统还有园票。", archived=True, compressed=True)
+    rollout(tmp_path, "active", "这次刚问到双货币系统。")
+    rollout(tmp_path, "noise", "我们以前的那次对话里讨论过数据库系统。")
+    before = snapshot(tmp_path)
+    q = "我之前在哪次对话里讨论过双货币系统？当时是怎么决定的？"
+    assert search(q) == search(q, mode="knowledge")
+    assert search(q)["status"] == "empty"
+    page = search(q, mode="auto")
+    assert page["knowledge_status"] == "empty" and page["memories"] == []
+    assert page["total_matches"] == 2 and page["sessions_searched"] == 3
+    assert {(m["session_id"], m["role"], m["archived"]) for m in page["history"]} == {
+        ("june", "user", False), ("may", "assistant", True),
+    }
+    for match in page["history"]:
+        assert match["project_name"] == "orchard" and "双货币系统" in match["excerpt"]
+        assert match["session_time"] == "2026-10-22T16:00:00Z"
+        full = search(q, mode="auto", detail="full", read_cursor=match["read_cursor"])
+        texts = full["history"][0]["messages"]
+        assert [m["role"] for m in texts] == ["user", "assistant"]
+        assert texts[-1]["text"] in ("工坊币用来强化。", "双货币系统还有园票。")
+    assert snapshot(tmp_path) == before and not (tmp_path / "db").exists()
+
+
+def test_history_and_knowledge_are_independent_and_read_only(tmp_path, backend, monkeypatch):
+    _seed(backend, "orchard", "Cobalt8715", "Use code Cobalt8715.")
+    rollout(tmp_path, "may", "Cobalt8715 used to be Violet3419.")
+    before = snapshot(backend.data_dir)
+    assert search("Violet3419", data_dir=backend.data_dir, mode="auto")["history"]
+    assert search("Violet3419", data_dir=backend.data_dir, mode="knowledge")["status"] == "empty"
+    assert search("Cobalt8715", data_dir=backend.data_dir, mode="history")["memories"] == []
+    assert snapshot(backend.data_dir) == before
+    monkeypatch.setattr("harness_mem.search.history.CodexAdapter.list_session_metadata",
+                        lambda *a, **kw: pytest.fail("No native read after a knowledge hit"))
+    assert search("Cobalt8715", mode="auto", data_dir=backend.data_dir) == search(
+        "Cobalt8715", mode="knowledge", data_dir=backend.data_dir)
+
+
+def test_history_has_role_project_and_policy_boundaries(tmp_path):
+    rollout(tmp_path, "private", "VisibleToken <private>SecretToken</private>", extra=[
+        message("developer", "SecretToken"), message("system", "SecretToken"),
+        {"type": "response_item", "payload": {"type": "function_call_output", "output": "SecretToken"}},
+        {"type": "response_item", "payload": {"type": "reasoning", "text": "SecretToken"}},
+        message("user", "<private>SecretToken", "turn2"),
+        message("assistant", "SecretToken</private>VisibleToken", "turn2"),
+    ])
+    rollout(tmp_path, "other", "VisibleToken", project="pear")
+    rollout(tmp_path, "blocked", "SecretToken", project="excluded")
+    (tmp_path / "excluded/.harness-mem.toml").write_text("[capture]\nenabled = false\n", encoding="utf8")
+    rollout(tmp_path, "late", "SecretToken", extra=[
+        {"type": "turn_context", "payload": {"cwd": str(tmp_path / "excluded")}}])
+    rollout(tmp_path, "bot", "VisibleToken", "User: QuotedToken", source="subagent")
+    assert not search("SecretToken", mode="history")["history"]
+    page = search("VisibleToken", mode="history", scope="project", project_name="orchard")
+    assert {m["session_id"] for m in page["history"]} == {"private", "bot"}
+    assert "SecretToken" not in str(page)
+    row, = search("QuotedToken", mode="history")["history"]
+    assert row["role"] == "assistant" and row["origin"] == "delegated"
+    assert search("VisibleToken", mode="history", scope="project")["status"] == "invalid"
+    assert search("", mode="history")["status"] == "invalid"
+    assert search("VisibleToken", mode="other")["status"] == "invalid"
+
+
+def test_auto_supplements_only_the_missing_part(tmp_path, backend):
+    _seed(backend, "orchard", "夜间还书流程", "夜间还书时要去北边的值班室。")
+    rollout(tmp_path, "earlier", "夜间还书应该去哪里？", "已经不用原来的柜子。")
+    rollout(tmp_path, "other", "双货币系统包含园票和工坊币。")
+    q = "夜间还书应该去哪里？双货币系统怎么设计？"
+    result = search(q, mode="auto", data_dir=backend.data_dir)
+    assert result["memories"][0]["title"] == "夜间还书流程"
+    assert result["history_query"] == "双货币系统怎么设计？"
+    hit, = result["history"]
+    assert hit["session_id"] == "other"
+    full = search(result["history_query"], mode="history", detail="full",
+                  read_cursor=hit["read_cursor"], data_dir=backend.data_dir)
+    assert "园票" in full["history"][0]["messages"][0]["text"]
+
+
+def test_paginate_expand_and_reject_stale_selection(tmp_path):
+    q = "Needle189"
+    a = rollout(tmp_path, "a", "start " * 200 + q + " tail")
+    b = rollout(tmp_path, "b", q, archived=True)
+    page = search(q, mode="history", budget_tokens=100, scope="project", project_name="orchard")
+    first, = page["history"]
+    args = page["continuation"]["arguments"]
+    second = search(**args)
+    last, = second["history"]
+    assert {first["session_id"], last["session_id"]} == {"a", "b"}
+    assert "continuation" not in second
+    item = next(x for x in [first, last] if x["session_id"] == "a")
+    assert q in item["excerpt"] and len(item["excerpt"]) < 400
+    read = dict(mode="history", scope="project", project_name="orchard",
+                detail="full", read_cursor=item["read_cursor"])
+    assert len(search(q, **read)["history"][0]["messages"][0]["text"]) > 1000
+    assert search(q + "X", **read)["status"] == "invalid"
+    assert search(q, **{**read, "scope": "all"})["status"] == "invalid"
+    a.write_bytes(a.read_bytes().replace(b"tail", b"edit"))
+    assert search(q, **read)["status"] == "invalid"
+    assert search(**args)["status"] == "invalid"
+    b.unlink()
+    assert search(q, mode="history")["total_matches"] == 1
+
+
+def test_broken_sources_and_database_are_not_silent_misses(tmp_path):
+    db = canonical_store_path(tmp_path / "db")
+    db.parent.mkdir(exist_ok=True, parents=True)
+    db.write_bytes(b"corrupt")
+    path = rollout(tmp_path, "broken", "sample", compressed=True)
+    path.write_bytes(path.read_bytes()[:-3])
+    assert search("sample", mode="history")["status"] == "unavailable"
+    rollout(tmp_path, "ok", "sample")
+    page = search("sample", mode="auto")
+    assert page["knowledge_status"] == "unavailable" and page["incomplete"]
+    assert page["total_matches"] == 1 and page["history"][0]["session_id"] == "ok"
+    assert db.read_bytes() == b"corrupt"
+
+
+def test_identically_named_projects_are_separate_and_scoped(tmp_path):
+    rollout(tmp_path, "first", "Orchid205", project="a/garden")
+    rollout(tmp_path, "second", "Orchid205", project="b/garden")
+    all_rows = search("Orchid205", mode="history")["history"]
+    assert len({m["project_name"] for m in all_rows}) == 2
+    for item in all_rows:
+        scoped = search("Orchid205", mode="history", project_name=item["project_name"], scope="project")
+        assert [row["session_id"] for row in scoped["history"]] == [item["session_id"]]
+
+
+def test_monitoring_events_do_not_become_chat_and_policy_change_blocks_reread(tmp_path):
+    rollout(tmp_path, "old", "Find Crimson915", extra=[
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "OldPrompt234"}},
+        {"type": "event_msg", "payload": {"type": "agent_message", "phase": "final_answer",
+                                         "message": "OldAnswer457"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": "Hidden111"}},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "Hidden111"}},
+    ])
+    assert not search("Hidden111", mode="history")["history"]
+    assert search("OldAnswer457", mode="history")["history"][0]["role"] == "assistant"
+    cursor = search("OldPrompt234", mode="history")["history"][0]["read_cursor"]
+    (tmp_path / "orchard/.harness-mem.toml").write_text('[capture]\nignore_session_ids=["old"]\n', encoding="utf8")
+    assert not search("OldPrompt234", mode="history", detail="full", read_cursor=cursor)["history"]

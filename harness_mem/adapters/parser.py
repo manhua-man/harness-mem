@@ -852,6 +852,7 @@ def parse_codex_archive_jsonl_session(
     *,
     issues: list[Issue] | None = None,
     content: str | None = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], list[Turn]]:
     """Parse a Codex ``rollout-*.jsonl`` archive into metadata and turns."""
     session_meta: dict[str, Any] = {
@@ -887,14 +888,15 @@ def parse_codex_archive_jsonl_session(
         return turn_lookup[actual_id]
 
     try:
-        raw_content = (
-            content
-            if content is not None
-            else read_rollout_bytes(session_path).decode("utf-8-sig", errors="replace")
-        )
-        archive_scan = scan_jsonl(raw_content)
-        session_meta["invalid_json_lines"] = len(archive_scan.errors)
-        records = archive_scan.records
+        if records is None:
+            raw_content = (
+                content
+                if content is not None
+                else read_rollout_bytes(session_path).decode("utf-8-sig", errors="replace")
+            )
+            archive_scan = scan_jsonl(raw_content)
+            session_meta["invalid_json_lines"] = len(archive_scan.errors)
+            records = archive_scan.records
         header = next((r.get("payload") for r in records if r.get("type") == "session_meta"), None)
         if isinstance(header, dict):
             native_id = header.get("id")
