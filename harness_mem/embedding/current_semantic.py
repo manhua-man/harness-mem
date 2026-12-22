@@ -159,7 +159,7 @@ class _Encoder:
 
 def semantic_discovery(
     documents: list[tuple[str, str]], *, query: str, task_context: str, namespace: str,
-    minimum_score: float | None = None,
+    minimum_score: float | None = None, headings: dict[str, str] | None = None,
     candidate_scores: dict[str, float] | None = None,
 ) -> SemanticResult:
     """Rank all supplied current identities; unavailable never means no match.
@@ -175,6 +175,8 @@ def semantic_discovery(
         return SemanticResult([], _digest({**identity, "status": "unavailable", "reason": reason}),
                               "unavailable", reason)
 
+    if headings:
+        identity["views"] = "document-and-heading-v1"
     if embeddings_disabled():
         return unavailable("Semantic discovery is disabled.")
     configured = os.environ.get(MODEL_DIRECTORY_ENV, "").strip()
@@ -204,10 +206,22 @@ def semantic_discovery(
                 _ENCODERS[binding] = encoder
             cache_key = binding, namespace
             cached = _DOCUMENT_CACHES.get(cache_key, {})
-            content = {key: sha256(text.encode()).hexdigest() for key, text in documents}
+            content = {
+                key: _digest([text, headings.get(key)]) if headings else sha256(text.encode()).hexdigest()
+                for key, text in documents
+            }
             missing = [(key, text) for key, text in documents
                        if key not in cached or cached[key][0] != content[key]]
             fresh_vectors = encoder.encode([text for _, text in missing]) if missing else []
+            if headings and missing:
+                # An independent window lets a short heading match without
+                # truncating the statement or embedding the query twice.
+                import numpy as np
+
+                positions = [i for i, (key, _) in enumerate(missing) if headings.get(key)]
+                labels = encoder.encode([headings[missing[i][0]] for i in positions]) if positions else []
+                for index, label in zip(positions, labels, strict=True):
+                    fresh_vectors[index] = np.concatenate((fresh_vectors[index], label))
             current = {key: cached[key] for key, _ in documents
                        if key in cached and cached[key][0] == content[key]}
             for (key, _), vectors in zip(missing, fresh_vectors):
@@ -223,8 +237,6 @@ def semantic_discovery(
             scores = [(key, float((current[key][1] @ query_vectors.T).max())) for key, _ in documents]
             ordered = [key for key, score in sorted(scores, key=lambda item: (-item[1], item[0]))
                        if minimum_score is None or score >= minimum_score]
-            # Search can compare neighbors from this encoding without a
-            # second inference. Never put query scores in the document cache.
             if candidate_scores is not None:
                 candidate_scores.update((key, score) for key, score in scores
                                         if minimum_score is None or score >= minimum_score)

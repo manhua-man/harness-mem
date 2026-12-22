@@ -227,12 +227,46 @@ async def search_current_knowledge(
     )
 
 
+def _topic_context(entry: KnowledgeEntry) -> str:
+    """Only structured, authored paths can supply context for a short fact."""
+    if entry.source_report is not None or len(entry.module_path) < 2:
+        return ""
+    return " ".join(dict.fromkeys(
+        part for part in entry.module_path if part not in (entry.title, entry.effective_project)
+    ))
+
+
+def _fuse_question_matches(
+    lexical: list[KnowledgeEntry], semantic: list[KnowledgeEntry], similarities: dict[str, float],
+) -> list[KnowledgeEntry]:
+    """Keep both routes, giving a clear lead more weight than two tail hits."""
+    if not lexical or not semantic:
+        return lexical or semantic
+    # Smaller rank offset than general search: a top result from either
+    # route can beat a candidate ranked fifth or lower by both.
+    scores = {entry.id: 1 / (3 + rank) for rank, entry in enumerate(lexical, 1)}
+    for rank, entry in enumerate(semantic, 1):
+        # Interpolate between the Chinese admission floor and the stricter
+        # general threshold. A marginal neighbor still contributes a vote.
+        confidence = min(1.0, max(0.0, (similarities.get(entry.id, 0.60) - 0.55) / 0.10))
+        scores[entry.id] = scores.get(entry.id, 0.0) + (0.5 + confidence) / (3 + rank)
+    # If both routes independently identify the same project, give related
+    # evidence a small advantage. Never narrow the search to that project.
+    owner = lexical[0].effective_project
+    candidates = {entry.id: entry for entry in lexical + semantic}
+    if owner and owner == semantic[0].effective_project:
+        for key, entry in candidates.items():
+            if entry.effective_project == owner:
+                scores[key] *= 1.25
+    return sorted(candidates.values(), key=lambda entry: -scores[entry.id])
+
+
 def rank_current_knowledge(
     entries: list[KnowledgeEntry], *, query: str, project_name: str | None,
     data_dir: Path | None, limit: int | None = None, source_context: bool = False,
     expand_long_query: bool = False, task_context: str | None = None,
     discovery: dict | None = None, source_kinds: dict[str, tuple[str, ...]] | None = None,
-    user_search: bool = False, include_weak: bool = False,
+    user_search: bool = False,
 ) -> list[KnowledgeEntry]:
     """Rank an already scoped snapshot. Only Search opts into question recovery."""
     natural = expand_long_query and is_natural_question(query)
@@ -243,10 +277,6 @@ def rank_current_knowledge(
         and (natural or (query.endswith(("?", "？")) and bool(_CJK_DIRECT_QUESTION.search(query))
                          and bool(_cjk_query_pairs(query))))
     )
-    # Mark weak matches locally. Prune only after both routes have ranked
-    # the original candidates, so a second signal can rescue a weak one.
-    filter_weak = chinese_question and not include_weak
-    weak: set[str] = set()
     count_terms = None
     exact: list[KnowledgeEntry] = []
     if not query.strip():
@@ -265,8 +295,7 @@ def rank_current_knowledge(
         count_terms = cached_term_counts
         ranked = _rank_current_entries(entries, query, count_terms=count_terms,
                                        source_context=source_context or natural or chinese_question,
-                                       chinese_question=chinese_question,
-                                       weak_matches=weak if filter_weak else None)
+                                       chinese_question=chinese_question)
         if not ranked:
             ranked = _rank_conjoined_topics(entries, query, count_terms=count_terms)
         if expand_long_query and not source_context:
@@ -296,12 +325,21 @@ def rank_current_knowledge(
         if data_dir is None:
             raise ValueError("Semantic discovery requires a data directory.")
         namespace = str(Path(data_dir).resolve())
+        # The heading is often closer to a question than a terse answer.
+        # Keep the original document view, including all qualifications.
+        headings = {}
+        if chinese_question:
+            for entry in entries:
+                title = _searchable_fields(entry)[0]
+                if title.strip():
+                    headings[entry.id] = f"{_topic_context(entry)} {title}".strip()
         similarities: dict[str, float] = {}
         semantic = semantic_discovery(
             [(entry.id, "\n".join(_searchable_fields(entry))) for entry in entries],
             query=query, task_context=task_context or "", namespace=namespace,
+            **({"headings": headings} if headings else {}),
+            **({"candidate_scores": similarities} if chinese_question else {}),
             **({"minimum_score": 0.55 if chinese_question else 0.65} if task_context is None else {}),
-            **({"candidate_scores": similarities} if filter_weak else {}),
         )
         if discovery is not None:
             discovery.update(
@@ -311,17 +349,9 @@ def rank_current_knowledge(
         if semantic.status == "available":
             by_id = {entry.id: entry for entry in entries}
             semantic_entries = [by_id[identity] for identity in semantic.ordered_ids if identity in by_id]
-            if task_context is None:
-                if filter_weak:
-                    # An independent lexical match corroborates a semantic
-                    # neighbor. For semantic-only hits, keep the stronger half
-                    # of the score range above admission, or any strong match.
-                    weak.difference_update(semantic.ordered_ids)
-                    if similarities:
-                        lexical = {entry.id for entry in ranked}
-                        floor = min(0.65, (0.55 + max(similarities.values())) / 2)
-                        weak.update(key for key, score in similarities.items()
-                                    if key not in lexical and score < floor)
+            if chinese_question:
+                combined = _fuse_question_matches(ranked, semantic_entries, similarities)
+            elif task_context is None:
                 # A match in both channels should outrank a stray literal span
                 # from another project. Keep both independent discovery routes.
                 scores: dict[str, float] = {}
@@ -341,16 +371,12 @@ def rank_current_knowledge(
     if parts:
         prioritized = _prioritize_question_parts(
             entries, ranked, parts, count_terms=count_terms or _term_counts, discovery=discovery,
-            weak_matches=weak,
         )
         exact_objects = {id(entry) for entry in exact}
         ranked = exact + [entry for entry in prioritized if id(entry) not in exact_objects]
     results = _deduplicate_current(ranked, across_projects=project_name is None, source_kinds=source_kinds)
-    if chinese_question and not exact:
-        if not parts and len(results) > 1:
-            _rerank_by_passage(results, query)
-        if weak:
-            results = [entry for entry in results if entry.id not in weak]
+    if chinese_question and not parts and not exact and len(results) > 1:
+        _rerank_by_passage(results, query)
     return results if limit is None else results[: max(0, int(limit))]
 
 
@@ -403,7 +429,6 @@ def passage_preview(query: str, body: str, length: int) -> str:
 def _prioritize_question_parts(
     entries: list[KnowledgeEntry], overall: list[KnowledgeEntry], parts: list[str],
     *, count_terms: Callable[[str], Counter[str]], discovery: dict | None,
-    weak_matches: set[str],
 ) -> list[KnowledgeEntry]:
     """Give each explicit part first-page space, using the full question as context."""
     # Fuse whole-question and part rankings before pagination. A literal
@@ -420,10 +445,6 @@ def _prioritize_question_parts(
             # A follow-up without its subject can share a few meaningful
             # terms with a leading result while missing the standalone cutoff.
             matches = _rank_current_entries(overall[:6], part, count_terms=count_terms, source_context=True)
-        if matches:
-            # A short independent request can look weak against the full
-            # question. Keep its best match, even without diagnostics.
-            weak_matches.discard(matches[0].id)
         for rank, entry in enumerate(matches, 1):
             key = (entry.project_name, entry.id)
             scores[key] = scores.get(key, 0.0) + 1 / (12 + rank)
@@ -510,7 +531,6 @@ def _rank_current_entries(
     entries: list[KnowledgeEntry], query: str,
     *, count_terms: Callable[[str], Counter[str]] | None = None,
     source_context: bool = False, chinese_question: bool = False,
-    weak_matches: set[str] | None = None,
 ) -> list[KnowledgeEntry]:
     count_terms = _term_counts if count_terms is None else count_terms
     topic = _QUESTION_FRAMING.sub(" ", _CJK_DIRECT_QUESTION.sub(" ", query)) if chinese_question else query
@@ -617,6 +637,10 @@ def _rank_current_entries(
         if frequency == 1 and not query_pairs:
             distinctive_terms.add(term)
 
+    question_clauses = [
+        clause
+        for clause in re.split(r"[，,。？！；;!?]", topic)
+    ] if chinese_question else []
     scored = []
     secondary = []
     for entry, (raw_title, raw_statement), (title, _statement), content in zip(
@@ -624,6 +648,20 @@ def _rank_current_entries(
     ):
         matches = terms.intersection(content)
         pairs = matches.intersection(query_pairs)
+        # A category alone cannot surface a project. Require a separate
+        # authored term and discount path evidence relative to the title.
+        context_terms: set[str] = set()
+        if chinese_question and matches:
+            context = _topic_context(entry)
+            if context:
+                scope = count_terms(f"{entry.effective_project} {context}")
+                context_terms = {
+                    term for term in (terms & scope.keys()) - matches
+                    if any(term not in hit and hit not in term for hit in matches)
+                }
+                matches.update(context_terms)
+                pairs.update(context_terms & query_pairs)
+        supported_title = False
         # A question or transcript may span multiple topics. Two matching
         # pairs can surface a candidate even when most of the prose differs.
         if not (
@@ -644,30 +682,39 @@ def _rank_current_entries(
                 # If only a single character points at the title, it must
                 # belong to the same phrase, not a different question clause.
                 title_support = support.intersection(title)
-                if support and (pair in title or len(title_support) >= 2 or any(
+                supported_title = bool(title_support) and any(
+                    pair in clause and len(title_support.intersection(clause)) >= (1 if pair in title else 2)
+                    for clause in question_clauses
+                )
+                if not supported_title and support and (pair in title or len(title_support) >= 2 or any(
                     char + pair in topic or pair + char in topic for char in title_support
                 )):
                     secondary.append((entry, weights[pair], pair in title, len(support)))
-            matches.difference_update(query_pairs)
+            if not supported_title:
+                matches.difference_update(query_pairs | context_terms)
         matched = [term for term in ordered_terms if term in matches]
         coverage = sum(weights[term] for term in matched)
         if not coverage:
             continue
         # Title evidence leads; frequency and category only break content ties.
-        relevance = sum(weights[term] * (3 if term in title else 1) for term in matched)
+        relevance = sum(
+            weights[term] * (3 if term in title else 1.5 if term in context_terms else 1)
+            for term in matched
+        )
+        if supported_title:
+            relevance += coverage * 0.5
         repetitions = sum(min(content[term], 3) for term in matched)
         module = count_terms(" ".join(entry.module_path))
         category = sum(weights[term] for term in matched if term in module)
         scored.append((entry, coverage, relevance, repetitions, category, len(matched),
-                       bool(matches.intersection(explicit_identifiers | distinctive_terms)),
+                       bool(supported_title or matches.intersection(explicit_identifiers | distinctive_terms)),
                        frozenset(matches)))
 
     # Keep direct multi-term topic evidence independently of a stronger match.
     # A full-term reference must not displace a short answer such as "Lease
     # timeout: Fourteen days". The relative check only filters weaker isolated
     # words such as the product name in a more specific Quickstart question.
-    best_coverage = max((item[1] for item in scored), default=0)
-    cutoff = best_coverage / 2
+    cutoff = max((item[1] for item in scored), default=0) / 2
     # Explicit identifiers and terms unique to one fact remain independent topics.
     # A many-word match elsewhere must not suppress its only current fact.
     admitted = [item for item in scored if item[1] >= cutoff or item[5] >= 2 or item[6]]
@@ -680,21 +727,6 @@ def _rank_current_entries(
         and item[0].title.strip().casefold() != single.casefold()
         and bool(item[7].intersection(compound_terms))
     )]
-    if weak_matches is not None and compound_terms:
-        # A name by itself is weak only when more specific hits already
-        # cover it. Keep independent names and give title matches more room.
-        for entry, coverage, relevance, _, _, size, named, hits in admitted:
-            if size == 1 and hits <= compound_terms:
-                # An anchored fact may rephrase the rest of the question.
-                # Require some additional, non-common content in that case.
-                title, statement = _searchable_fields(entry)
-                if not rare_chars.intersection(title + statement):
-                    weak_matches.add(entry.id)
-            elif not named and coverage < best_coverage / 3 and relevance < cutoff:
-                weak_matches.add(entry.id)
-        for entry, weight, _, _ in secondary:
-            if weight < cutoff:
-                weak_matches.add(entry.id)
     admitted.sort(key=lambda item: (
         -item[2], -item[1], -item[3], -item[4],
         item[0].title, item[0].effective_project, item[0].id,
