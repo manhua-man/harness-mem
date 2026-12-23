@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any, cast
 from collections.abc import Iterable, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
+from harness_mem.adapters.codex_messages import delegated_request, extract_archived_text, sanitize_archived_user_text
 from harness_mem.adapters.codex_rollout import read_rollout_bytes
 from harness_mem.adapters.protocol import SessionRecord
 
@@ -49,12 +51,124 @@ def _codex_header_origin(payload: Mapping[str, Any]) -> dict[str, str]:
     return {"kind": "declared_unknown"}
 
 
+def _turn_time(value: Any) -> int | None:
+    """Native UUIDv7 creation time in milliseconds, never a lexical ID comparison."""
+    if not isinstance(value, str):
+        return None
+    try:
+        uid = UUID(value)
+    except ValueError:
+        return None
+    return uid.int >> 80 if uid.version == 7 else None
+
+
+def _event(row: Mapping[str, Any], kind: str) -> bool:
+    payload = row.get("payload")
+    return row.get("type") == "event_msg" and isinstance(payload, dict) and payload.get("type") == kind
+
+
+def _child_turn(records, start, header, *, directed=False):
+    """Corroborate the first task with native context, incoming work and completion."""
+    if start >= len(records) or not _event(records[start], "task_started"):
+        return False
+    turn = records[start]["payload"].get("turn_id")
+    if not isinstance(turn, str) or not turn:
+        return False
+    context = incoming = completed = False
+    for i in range(start + 1, len(records)):
+        row = records[i]
+        if _event(row, "task_started"):
+            break
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        if not incoming and (_event(row, "user_message") or _event(row, "agent_message")
+                             or row.get("type") == "retained_context"):
+            return False
+        if row.get("type") == "turn_context":
+            if payload.get("turn_id") != turn:
+                return False
+            context = True
+        elif _event(row, "item_completed"):
+            if payload.get("thread_id") != header["id"] or payload.get("turn_id") != turn:
+                return False
+            item = payload.get("item")
+            if not isinstance(item, dict):
+                return False
+            completed = True
+            if not incoming and item.get("type") != "UserMessage":
+                return False
+            if not incoming:
+                previous = records[i - 1]
+                message = previous.get("payload")
+                if (directed or not context or previous.get("type") != "response_item"
+                        or not isinstance(message, dict) or message.get("role") != "user"
+                        or message.get("type") != "message"):
+                    return False
+                text = extract_archived_text(item.get("content"))
+                if not text or text != extract_archived_text(message.get("content")):
+                    return False
+                incoming = True
+        elif row.get("type") == "response_item" and not incoming:
+            if payload.get("role") == "user" and sanitize_archived_user_text(
+                    extract_archived_text(payload.get("content"))):
+                # Setup messages may precede context. Real input must have a paired native item.
+                if not context or i + 1 >= len(records) or not _event(records[i + 1], "item_completed"):
+                    return False
+                item = records[i + 1]["payload"].get("item")
+                if not isinstance(item, dict) or item.get("type") != "UserMessage":
+                    return False
+            if payload.get("role") == "assistant":
+                return False
+            if payload.get("type") == "agent_message":
+                request = delegated_request(payload, header.get("agent_path"))
+                if not context or request.partition("\n")[0].strip() != "Message Type: NEW_TASK":
+                    return False
+                incoming = True
+    return incoming and completed
+
+
+def _legacy_history_start(records, header, parent):
+    """Old single-header exports stored the end ordinal instead of a usable cut.
+
+    The host can relabel inherited completion events with the child's ID.
+    Do not trust that ID alone or scan forward past a conflicting local task.
+    """
+    child = header["id"]
+    created = _turn_time(child)
+    if created is None or any(type(row.get("ordinal")) is not int or row["ordinal"] != i
+                              for i, row in enumerate(records)):
+        return None
+    fork = header.get("forked_from_id")
+    directed = fork == parent and header.get("session_id") == parent
+    if header.get("session_id") not in (child, parent):
+        return None
+    earlier = False
+    for index, row in enumerate(records):
+        if not _event(row, "task_started"):
+            continue
+        when = _turn_time(row["payload"].get("turn_id"))
+        if when is None or when < created:
+            # Pre-UUID compacted turns are distinguishable only with a
+            # subsequent NEW_TASK addressed to the child, never by user role.
+            if not fork or (when is None and not directed):
+                return None
+            earlier = True
+            continue
+        if (not fork and index != 1) or (fork and not earlier):
+            return None
+        if _child_turn(records, index, header, directed=directed):
+            return index
+        return None
+    return None
+
+
 def codex_history_start(records: Sequence[Mapping[str, Any]]) -> int:
     """Return the first locally authored record, or zero for a plain rollout.
 
     Desktop can prefix a delegated thread with an entire parent rollout. The
-    child's own header is still record zero. Trust the zero-based cut only when
-    the parent identity and the child's native settings event corroborate it.
+    child's own header is still record zero. Older layouts require independent
+    task evidence if the parent header or the settings marker is incomplete.
     """
     headers = [(i, record.get("payload")) for i, record in enumerate(records)
                if record.get("type") == "session_meta"]
@@ -73,16 +187,27 @@ def codex_history_start(records: Sequence[Mapping[str, Any]]) -> int:
     parent = _codex_header_origin(header).get("parent_thread_id")
     if (first != 0 or not isinstance(child, str) or not child.strip() or not parent
             or header.get("forked_from_id", parent) != parent
-            or type(start) is not int or not 1 < start < len(records)
-            or len(headers) != 2 or headers[1][0] != 1 or not isinstance(headers[1][1], dict)
-            or headers[1][1].get("id") != parent):
+            or type(start) is not int or not 1 < start <= len(records)):
         raise ValueError("codex_unverified_inherited_history")
+    if start == len(records):
+        boundary = _legacy_history_start(records, header, parent) if len(headers) == 1 else None
+        if boundary is None:
+            raise ValueError("codex_unverified_inherited_history")
+        return boundary
+    parent_header = (len(headers) == 2 and headers[1][0] == 1
+                     and isinstance(headers[1][1], dict) and headers[1][1].get("id") == parent)
     event = records[start]
-    marker = event.get("payload")
-    if (event.get("type") != "event_msg" or not isinstance(marker, dict)
-            or marker.get("type") != "thread_settings_applied" or marker.get("thread_id") != child):
+    if not _event(event, "thread_settings_applied"):
         raise ValueError("codex_unverified_inherited_history")
-    return start
+    marker = event["payload"]
+    if parent_header and marker.get("thread_id") == child:
+        return start
+    if ((parent_header and "thread_id" not in marker)
+            or (len(headers) == 1 and header.get("forked_from_id") == parent
+                and marker.get("thread_id") == child)):
+        if _child_turn(records, start + 1, header):
+            return start
+    raise ValueError("codex_unverified_inherited_history")
 
 
 def codex_session_origin(records: Iterable[Mapping[str, Any]]) -> dict[str, str]:

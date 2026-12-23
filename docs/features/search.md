@@ -33,6 +33,17 @@ if page["history"]:
 
 历史命中位于 `history`，与 `memories` 中的已保存知识分开。直接查原文时，`status` 为 `available` 表示有候选，`empty` 表示未命中，`unavailable` 表示无法确认检索结果。补查分问时看 `history_status`。`incomplete=true` 是独立标记，即使有候选，也可能有部分来源读取失败。历史陈述可能已经过时，子 Agent 的任务描述不能证明用户决策。
 
+从 0.4.3 起，历史检索按 `issues` 分原因计数，已识别的会话编号按原因列在 `issue_sessions` 中。扫描阶段尚未读到编号时只返回计数。结果不包含异常原文和本机文件路径。
+
+| 原因 | 如何判断 |
+|---|---|
+| `session_changed` | 读取期间原文或依赖发生变化。文件稳定后可重查。 |
+| `codex_unverified_inherited_history` | 暂时无法划清父子会话边界。旧格式会结合任务、轮次、收件人或原生完成项交叉核验，证据不足时跳过。 |
+| `invalid_compression`、`invalid_jsonl`、`invalid_rollout_record`、`empty_session` | 分别检查压缩帧、JSON 行、记录结构和内容是否为空。 |
+| `session_id_mismatch`、`invalid_codex_header`、`author_conflict`、`invalid_retained_answer` | 会话身份、头部、发言人或答复来源未通过校验。 |
+| `session_scan_failed`、`session_io_error`、`capture_config_error` | 分别检查会话发现、文件读取和项目采集配置。 |
+| `parse_failed`、`unreadable_session` | 其余解析或读取错误，不据此判断文件损坏。 |
+
 ## 按知识回读原文
 
 在 `mode="auto"` 下，带有对话引用的知识可返回 `source_cursor`。当需要核对该条知识的出处时，保持查询、范围、上下文和数据目录不变。例如，已选中某条 `item` 后可以这样读取。

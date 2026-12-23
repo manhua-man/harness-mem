@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from harness_mem.adapters.codex_rollout import decode_rollout_bytes, rollout_files, rollout_stem
+from harness_mem.adapters.codex_rollout import InvalidRolloutCompression, decode_rollout_bytes, rollout_files, rollout_stem
 from harness_mem.adapters.parser import (
     parse_codex_archive_jsonl_session,
     render_codex_conversation,
@@ -110,7 +110,8 @@ class CodexAdapter:
                     records.setdefault(os.path.normcase(str(path.resolve())), record)
                 except OSError as exc:
                     self._append_issue(
-                        issues, level="warning", code="session_scan_failed",
+                        issues, level="warning",
+                        code="invalid_compression" if isinstance(exc, InvalidRolloutCompression) else "session_scan_failed",
                         message=f"Failed to inspect Codex session file {path}: {exc}", path=path,
                     )
         ordered = sorted(records.values(), key=session_sort_key, reverse=True)

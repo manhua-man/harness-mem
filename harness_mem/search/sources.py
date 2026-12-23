@@ -13,7 +13,7 @@ from harness_mem.capture_policy import redact_private_text
 from harness_mem.commands.manual_condition_review import codex_user_span
 from harness_mem.config.errors import ConfigError
 from harness_mem.mcp.distill_projection import _parse_exchanges, render_distill_exchange_windows
-from harness_mem.search.history import CodexAdapter, _conversation, _dialogue, _digest
+from harness_mem.search.history import CodexAdapter, _conversation, _dialogue, _digest, _failure_code
 from harness_mem.storage.transcript_store import TranscriptStore
 from harness_mem.transcript_chunking import source_uri_from_path, transcript_revision, transcript_source_id
 
@@ -43,7 +43,7 @@ def _references(links):
     return groups, missing
 
 
-def _candidates(directory, entry, source, revision, records):
+def _candidates(directory, entry, source, revision, records, issue_sessions):
     # An archived or relocated session may have a different native path.
     session_id = None
     if (directory / "transcript_ledger.sqlite").is_file():
@@ -72,7 +72,11 @@ def _candidates(directory, entry, source, revision, records):
             source_uri=source_uri_from_path(record["path"]),
         ) == source for client in ("codex", "codex-archive")):
             continue
-        conversation = _conversation(record)
+        try:
+            conversation = _conversation(record)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ConfigError) as exc:
+            issue_sessions[_failure_code(exc)].add(sid)
+            raise
         if conversation is None:
             continue
         meta, turns, _, private = conversation
@@ -113,6 +117,7 @@ def _turns(candidate, references):
 def read_sources(directory, entry, links):
     groups, missing = _references(links)
     originals = []
+    issue_sessions = defaultdict(set)
     try:
         records = CodexAdapter(None, scope="all").list_session_metadata(issues=[])
     except (OSError, ValueError, ConfigError):
@@ -120,7 +125,7 @@ def read_sources(directory, entry, links):
     for (source, revision), references in sorted(groups.items()):
         missing += len(references)
         try:
-            candidate, = _candidates(directory, entry, source, revision, records)
+            candidate, = _candidates(directory, entry, source, revision, records, issue_sessions)
             for item in _turns(candidate, references):
                 if item not in originals:
                     originals.append(item)
@@ -131,4 +136,7 @@ def read_sources(directory, entry, links):
               "original": originals, "unavailable": missing}
     if missing:
         result["incomplete"] = True
+    if issue_sessions:
+        result["issues"] = {code: len(ids) for code, ids in issue_sessions.items()}
+        result["issue_sessions"] = {code: sorted(ids) for code, ids in issue_sessions.items()}
     return result

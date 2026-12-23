@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -10,7 +10,7 @@ import os
 import re
 
 from harness_mem.adapters.codex.adapter import CodexAdapter
-from harness_mem.adapters.codex_rollout import read_rollout_bytes
+from harness_mem.adapters.codex_rollout import InvalidRolloutCompression, read_rollout_bytes
 from harness_mem.adapters.parser import parse_codex_archive_jsonl_session
 from harness_mem.adapters.source_inspection import metadata_project_root, structured_roots
 from harness_mem.capture_policy import decide_capture, redact_private_text, source_capture_policy
@@ -34,13 +34,17 @@ def _records(path):
     # non-dialogue events as we go, retaining calls needed by verified answers.
     records = []
     input_calls = set()
+    inherited = False
     with (BytesIO(read_rollout_bytes(path)) if path.suffix.lower() == ".zst" else path.open("rb")) as stream:
         for line in stream:
             if not line.strip():
                 continue
             row = json.loads(line)
             if not isinstance(row, dict):
-                raise ValueError("invalid rollout record")
+                raise ValueError("invalid_rollout_record")
+            if not records and row.get("type") == "session_meta" and isinstance(row.get("payload"), dict):
+                inherited = "subagent_history_start_ordinal" in row["payload"]
+            ordinal = row.get("ordinal")
             payload = row.get("payload")
             kind = row.get("type")
             if kind == "response_item" and isinstance(payload, dict):
@@ -55,10 +59,17 @@ def _records(path):
                 elif event not in {"message", "agent_message"}:
                     row = {}
             elif kind == "event_msg" and isinstance(payload, dict):
-                if payload.get("type") not in {"user_message", "agent_message", "task_started", "thread_settings_applied"}:
+                if inherited and payload.get("type") == "item_completed":
+                    # Keep native provenance without retaining tool results or reasoning.
+                    item = payload.get("item")
+                    if isinstance(item, dict) and item.get("type") != "UserMessage":
+                        payload["item"] = {"type": item.get("type")}
+                elif payload.get("type") not in {"user_message", "agent_message", "task_started", "thread_settings_applied"}:
                     row = {}
             elif kind not in {"session_meta", "turn_context", "retained_context"}:
                 row = {}
+            if inherited and not row:
+                row = {"ordinal": ordinal}
             records.append(row)
     return records
 
@@ -73,7 +84,15 @@ def _conversation(record):
     stamps = _record_dependency_stamps(record)
     if not _admitted(source_capture_policy(record["project_roots"]), record):
         return None
-    records = _records(record["path"])
+    try:
+        records = _records(record["path"])
+    except (OSError, ValueError) as exc:
+        # A concurrent append may leave the reader on an incomplete JSON line.
+        if not _unchanged(stamps):
+            raise ValueError("session_changed") from exc
+        raise
+    if not _unchanged(stamps):
+        raise ValueError("session_changed")
     roots = list(dict.fromkeys(structured_roots(records, "codex")))
     stamps.extend(_record_dependency_stamps({**record, "project_roots": roots}))
     policy = source_capture_policy(roots)
@@ -81,10 +100,34 @@ def _conversation(record):
         return None
     issues = []
     meta, turns = parse_codex_archive_jsonl_session(record["path"], records=records, issues=issues)
-    if (issues or not any(records) or meta.get("native_session_id") not in (None, record["session_id"])
-            or not _unchanged(stamps)):
-        raise ValueError("unreadable or changing session")
+    if not _unchanged(stamps):
+        raise ValueError("session_changed")
+    if issues:
+        raise ValueError(issues[0]["code"])
+    if not any(records):
+        raise ValueError("empty_session")
+    if meta.get("native_session_id") not in (None, record["session_id"]):
+        raise ValueError("session_id_mismatch")
     return meta, turns, metadata_project_root(roots), policy.capture_private_tags
+
+
+def _failure_code(exc):
+    # Only expose stable issue codes. Exception messages can contain private paths or text.
+    if isinstance(exc, InvalidRolloutCompression):
+        return "invalid_compression"
+    if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
+        return "invalid_jsonl"
+    if isinstance(exc, OSError):
+        return "session_io_error"
+    if isinstance(exc, ConfigError):
+        return "capture_config_error"
+    if isinstance(exc, ValueError) and str(exc) in {
+        "session_changed", "session_id_mismatch", "empty_session", "invalid_rollout_record",
+        "codex_unverified_inherited_history", "invalid_codex_header", "invalid_retained_answer",
+        "author_conflict", "parse_failed",
+    }:
+        return str(exc)
+    return "unreadable_session"
 
 
 def _dialogue(turns, private_tags):
@@ -195,6 +238,7 @@ def search_history(query, *, directory, project, budget_tokens, cursor, read_cur
     terms = _passage_terms(_HISTORY_FRAMING.sub(" ", query))
     issues = []
     failures = Counter()
+    issue_sessions = defaultdict(list)
     try:
         records = CodexAdapter(None, scope="all").list_session_metadata(issues=issues)
         labels = _project_context_labels(directory)
@@ -227,12 +271,17 @@ def search_history(query, *, directory, project, budget_tokens, cursor, read_cur
             rows = list(_matches(record, conversation, name, query.casefold(), terms, binding, read_cursor))
             matches.extend(rows)
             searched += 1
-        except (OSError, ValueError, KeyError, TypeError, AttributeError, ConfigError):
-            failures["unreadable_session"] += 1
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ConfigError) as exc:
+            code = _failure_code(exc)
+            failures[code] += 1
+            issue_sessions[code].append(record["session_id"])
     matches.sort(key=lambda pair: pair[0], reverse=True)
     results = [item for _, item in matches]
     if read_cursor is not None and len(results) != 1:
-        return _invalid("History selection changed or is no longer available. Search again.")
+        invalid = _invalid("History selection changed or is no longer available. Search again.")
+        if failures:
+            invalid.update(incomplete=True, issues=dict(failures), issue_sessions=dict(issue_sessions))
+        return invalid
     result = {
         "query": query, "project_name": project, "memories": [], "history": [],
         "status": "available" if results else "unavailable" if failures else "empty",
@@ -240,6 +289,8 @@ def search_history(query, *, directory, project, budget_tokens, cursor, read_cur
     }
     if failures:
         result.update(incomplete=True, issues=dict(failures))
+        if issue_sessions:
+            result["issue_sessions"] = dict(issue_sessions)
     if read_cursor is not None:
         result["history"] = results
         return result

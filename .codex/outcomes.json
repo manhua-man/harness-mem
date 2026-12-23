@@ -188,7 +188,7 @@
           "description": "Import Distill, query an empty local store using Search and verify an unchanged workspace and host configuration in a fresh wheel environment.",
           "evidence_tier": "direct",
           "timeout_seconds": 120,
-          "command": ["{python}", "code/scripts/smoke_fresh_install.py", "--expected-version", "v0.4.2"],
+          "command": ["{python}", "code/scripts/smoke_fresh_install.py", "--expected-version", "v0.4.3"],
           "expect": {
             "exit_code": 0,
             "json": {

@@ -74,7 +74,8 @@ def search(
             supplement = history(history_query)
             result.update(knowledge_status=result["status"], status="available",
                           history_status=supplement["status"], history_query=history_query)
-            for key in ("history", "sessions_searched", "total_matches", "continuation", "incomplete", "issues"):
+            for key in ("history", "sessions_searched", "total_matches", "continuation", "incomplete", "issues",
+                        "issue_sessions"):
                 if key in supplement:
                     result[key] = supplement[key]
     return result

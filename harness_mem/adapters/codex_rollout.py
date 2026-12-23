@@ -8,6 +8,10 @@ from pathlib import Path
 import zstandard as zstd
 
 
+class InvalidRolloutCompression(OSError):
+    """The Zstandard stream failed verification, distinct from an I/O error."""
+
+
 def is_rollout_path(path: Path) -> bool:
     return path.name.startswith("rollout-") and path.name.lower().endswith((".jsonl", ".jsonl.zst"))
 
@@ -43,9 +47,9 @@ def decode_rollout_bytes(path: Path, raw: bytes) -> bytes:
                 if decoder.eof:
                     decoder = None
     except zstd.ZstdError as exc:
-        raise OSError("invalid Zstandard rollout") from exc
+        raise InvalidRolloutCompression("invalid Zstandard rollout") from exc
     if not raw or decoder is not None:
-        raise OSError("incomplete Zstandard rollout")
+        raise InvalidRolloutCompression("incomplete Zstandard rollout")
     return bytes(out)
 
 
@@ -62,4 +66,4 @@ def read_rollout_bytes(path: Path, *, limit: int | None = None) -> bytes:
             with zstd.ZstdDecompressor().stream_reader(stream, read_across_frames=True) as reader:
                 return reader.read(limit)
         except zstd.ZstdError as exc:
-            raise OSError("invalid Zstandard rollout header") from exc
+            raise InvalidRolloutCompression("invalid Zstandard rollout header") from exc

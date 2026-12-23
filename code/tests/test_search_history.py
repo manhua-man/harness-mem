@@ -268,3 +268,99 @@ def test_source_read_revalidates_links_content_and_surviving_turns(tmp_path, bac
     _cite(backend, entry, first, "first", "First citation", "Changed.", digest="a" * 64)
     read["read_cursor"] = search(**args)["memories"][0]["source_cursor"]
     assert search(**read)["original"] == []
+
+
+def test_history_reports_causes_without_returning_exception_text(tmp_path):
+    rollout(tmp_path, "good", "UsableProof")
+    bad = rollout(tmp_path, "bad", "DoNotLeak")
+    bad.write_bytes(bad.read_bytes() + b'{"private":BadSensitiveInput}\n')
+    corrupt = rollout(tmp_path, "compressed", "DoNotLeak", compressed=True)
+    corrupt.write_bytes(corrupt.read_bytes()[:-3])
+    rollout(tmp_path, "broken", "DoNotLeak", extra=[["not", "a", "record"]])
+    rollout(tmp_path, "unverified", "DoNotLeak",
+            extra=[{"type": "session_meta", "payload": {"id": "foreign"}}])
+    empty = rollout(tmp_path, "blank", "DoNotLeak")
+    empty.write_bytes(b"")
+    before = snapshot(tmp_path)
+    result = search("UsableProof", mode="history")
+    assert result["incomplete"] and result["status"] == "available"
+    assert result["sessions_searched"] == 1 and result["total_matches"] == 1
+    assert result["issues"] == {
+        "invalid_jsonl": 1, "invalid_compression": 1, "invalid_rollout_record": 1,
+        "codex_unverified_inherited_history": 1, "empty_session": 1,
+    }
+    assert result["issue_sessions"]["codex_unverified_inherited_history"] == ["unverified"]
+    assert result["issue_sessions"]["invalid_jsonl"] == ["bad"]
+    assert "BadSensitiveInput" not in str(result) and str(tmp_path) not in str(result)
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("unfinished", [False, True])
+def test_active_append_is_not_reported_as_broken_json(tmp_path, monkeypatch, unfinished):
+    from harness_mem.search import history
+
+    path = rollout(tmp_path, "writing", "GrowingProof")
+    match, = search("GrowingProof", mode="history")["history"]
+    original = history._records
+
+    def append_then_read(p):
+        assert p == path
+        with p.open("ab") as stream:
+            stream.write(b'{"type":' if unfinished else b"{}\n")
+        return original(p)
+
+    monkeypatch.setattr(history, "_records", append_then_read)
+    result = search("GrowingProof", mode="history", detail="full", read_cursor=match["read_cursor"])
+    assert result["status"] == "invalid" and result["incomplete"]
+    assert result["issues"] == {"session_changed": 1}
+    assert result["issue_sessions"] == {"session_changed": ["writing"]}
+    assert not result["history"]
+
+
+@pytest.mark.parametrize("error,code", [
+    (PermissionError("private path"), "session_io_error"),
+    (ValueError("private parser text"), "unreadable_session"),
+])
+def test_history_safe_error_labels(tmp_path, monkeypatch, error, code):
+    from harness_mem.search import history
+
+    rollout(tmp_path, "err", "PrivateProbe")
+
+    def fail(_):
+        raise error
+
+    monkeypatch.setattr(history, "_records", fail)
+    reply = search("PrivateProbe", mode="history")
+    assert reply["issues"] == {code: 1} and reply["status"] == "unavailable"
+    assert str(error) not in str(reply)
+
+
+def test_mismatching_native_session_is_classified(tmp_path, monkeypatch):
+    from harness_mem.search import history
+
+    rollout(tmp_path, "mismatch", "MismatchProbe")
+    original = history.parse_codex_archive_jsonl_session
+
+    def mismatched(*args, **kwargs):
+        meta, turns = original(*args, **kwargs)
+        return {**meta, "native_session_id": "unrelated"}, turns
+
+    monkeypatch.setattr(history, "parse_codex_archive_jsonl_session", mismatched)
+    result = search("MismatchProbe", mode="auto")
+    assert result["issues"] == {"session_id_mismatch": 1} and not result["history"]
+
+
+def test_citation_read_reports_only_selected_session_failure(tmp_path, backend):
+    entry = _seed(backend, "orchard", "Cobalt8715", "Use code Cobalt8715.")
+    path = rollout(tmp_path, "cited", "Use blue", "Only in May.")
+    _cite(backend, entry, path, "cited", "Use blue", "Only in May.")
+    args = dict(query="Cobalt8715", mode="auto", data_dir=backend.data_dir)
+    cursor = search(**args)["memories"][0]["source_cursor"]
+    unrelated = rollout(tmp_path, "another", "No citation")
+    for target in (path, unrelated):
+        with target.open("ab") as stream:
+            stream.write(b"invalid JSON\n")
+    result = search(**args, detail="full", read_cursor=cursor)
+    assert result["unavailable"] == 1 and not result["original"]
+    assert result["issues"] == {"invalid_jsonl": 1}
+    assert result["issue_sessions"] == {"invalid_jsonl": ["cited"]}

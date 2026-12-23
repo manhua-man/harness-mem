@@ -158,3 +158,128 @@ def test_delegated_task_cannot_be_used_as_human_evidence(tmp_path):
         finally:
             await backend.close()
     asyncio.run(check())
+
+
+_CHILD = "01900000-0000-7000-8000-000000000001"
+_TURN = "01900000-0001-7000-8000-000000000002"
+_OLDER = "01899999-0000-7000-8000-000000000003"
+
+
+def _historical(root, layout):
+    base = _rollout(root)
+    head = base[0]["payload"]
+    head["id"] = _CHILD
+    marker = base[5]
+    marker["payload"]["thread_id"] = _CHILD
+    task = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": _TURN}}
+    context = {"type": "turn_context", "payload": {"turn_id": _TURN, "cwd": str(root)}}
+    complete = {"type": "event_msg", "payload": {
+        "type": "item_completed", "turn_id": _TURN, "thread_id": _CHILD, "item": {"type": "Reasoning"},
+    }}
+    local = [task, context, *base[7:9], complete, base[9]]
+    # These copies really can bear the child's ID. An item/thread match alone is unsafe.
+    prefix = [
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": _OLDER}},
+        *base[2:5],
+        {"type": "event_msg", "payload": {
+            "type": "item_completed", "turn_id": _OLDER, "thread_id": _CHILD,
+            "item": {"type": "UserMessage", "content": [{"type": "text", "text": "PARENT_REQUEST"}]},
+        }},
+    ]
+    if layout in {"plain", "old-fork"}:
+        head["session_id"] = _CHILD
+        del head["agent_path"]
+        complete["payload"]["item"] = {"type": "UserMessage",
+                                        "content": [{"type": "text", "text": "CHILD_TASK"}]}
+        local[2:4] = [{"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "CHILD_TASK"}],
+        }}]
+    if layout == "plain":
+        del head["forked_from_id"]
+        prefix = []
+    elif layout == "compact":
+        prefix[0]["payload"]["turn_id"] = "rollout-2"
+        prefix.insert(0, {"type": "compacted", "payload": {}})
+    elif layout == "no-thread":
+        del marker["payload"]["thread_id"]
+        prefix.insert(0, base[1])
+    marked = layout in {"no-thread", "no-parent-header"}
+    rows = [base[0], *prefix, *([marker] if marked else []), *local]
+    head["subagent_history_start_ordinal"] = 1 + len(prefix) if marked else len(rows)
+    for n, row in enumerate(rows):
+        row["ordinal"] = n
+    return rows
+
+
+@pytest.mark.parametrize("layout", ["plain", "old-fork", "compact", "no-thread", "no-parent-header"])
+def test_historical_child_cut_shared_by_capture_and_search(tmp_path, monkeypatch, layout):
+    from harness_mem.adapters.source_inspection import structured_roots
+    from harness_mem.search import search
+    from harness_mem.search.history import _records
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    rows = _historical(tmp_path, layout)
+    path = _write(tmp_path, rows, compressed=True)
+    before = path.read_bytes()
+    cut = codex_history_start(rows)
+    assert cut == codex_history_start(_records(path)) and cut > 0
+    assert set(structured_roots(rows, "codex")) == {str(tmp_path)}
+    meta, turns = parse_codex_archive_jsonl_session(path)
+    assert meta["codex_session_origin"] == {"kind": "delegated", "parent_thread_id": "parent"}
+    text = render_codex_conversation(turns)
+    assert "CHILD_TASK" in text and "CHILD_REPORT" in text and "PARENT_" not in text
+    hit, = search("CHILD_REPORT", mode="history")["history"]
+    assert hit["session_id"] == _CHILD and hit["origin"] == "delegated"
+    full = search("CHILD_REPORT", mode="history", detail="full", read_cursor=hit["read_cursor"])
+    assert "PARENT_" not in str(full) and "HIDDEN" not in str(full)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("layout,problem", [
+    ("old-fork", "undated-prefix"), ("old-fork", "newer-prefix"), ("old-fork", "different-body"),
+    ("old-fork", "ordinal"), ("plain", "context"), ("compact", "recipient"), ("compact", "self"),
+    ("compact", "prefix-input"), ("compact", "follow-up"), ("compact", "missing-completion"), ("no-thread", "wrong-turn"),
+    ("no-thread", "foreign-marker"), ("no-parent-header", "missing-fork"),
+    ("no-parent-header", "foreign-completion"),
+])
+def test_unproven_legacy_task_is_never_imported(tmp_path, layout, problem):
+    rows = _historical(tmp_path, layout)
+    header = rows[0]["payload"]
+    if problem == "undated-prefix":
+        rows[1]["payload"]["turn_id"] = "old-unknown"
+    elif problem == "newer-prefix":
+        rows[1]["payload"]["turn_id"] = _TURN
+    elif problem == "different-body":
+        rows[-2]["payload"]["item"]["content"][0]["text"] = "PARENT_REQUEST"
+    elif problem == "ordinal":
+        rows[2]["ordinal"] += 1
+    elif problem == "context":
+        rows[2]["payload"]["turn_id"] = _OLDER
+    elif problem == "recipient":
+        rows[-3]["payload"]["recipient"] = "/root/sibling"
+    elif problem == "self":
+        rows[-3]["payload"]["author"] = "/root/child"
+    elif problem == "prefix-input":
+        rows[-4] = {"ordinal": rows[-4]["ordinal"], "type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "PARENT_REQUEST"}],
+        }}
+    elif problem == "follow-up":
+        rows[-3]["payload"]["content"][0]["text"] = "Message Type: MESSAGE\nNot a new assignment"
+    elif problem == "missing-completion":
+        rows[-2]["payload"]["type"] = "task_complete"
+    elif problem == "wrong-turn":
+        rows[-2]["payload"]["turn_id"] = _OLDER
+    elif problem == "foreign-marker":
+        rows[header["subagent_history_start_ordinal"]]["payload"]["thread_id"] = "parent"
+    elif problem == "missing-fork":
+        del header["forked_from_id"]
+    else:
+        rows[-2]["payload"]["thread_id"] = "parent"
+    path = _write(tmp_path, rows)
+    issues = []
+    _, turns = parse_codex_archive_jsonl_session(path, issues=issues)
+    assert not turns and issues[0]["code"] == "codex_unverified_inherited_history"
+    from harness_mem.search.history import _records
+
+    with pytest.raises(ValueError, match="codex_unverified_inherited_history"):
+        codex_history_start(_records(path))
