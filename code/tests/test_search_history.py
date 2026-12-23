@@ -190,3 +190,81 @@ def test_monitoring_events_do_not_become_chat_and_policy_change_blocks_reread(tm
     cursor = search("OldPrompt234", mode="history")["history"][0]["read_cursor"]
     (tmp_path / "orchard/.harness-mem.toml").write_text('[capture]\nignore_session_ids=["old"]\n', encoding="utf8")
     assert not search("OldPrompt234", mode="history", detail="full", read_cursor=cursor)["history"]
+
+
+def _cite(backend, entry, path, sid, question, answer, *, digest=None):
+    from contextlib import closing
+    from urllib.parse import urlencode
+    from uuid import uuid4
+
+    from harness_mem.mcp.distill_projection import render_distill_exchange_windows
+    from harness_mem.storage.canonical_store import CanonicalStoreRuntime
+    from harness_mem.transcript_chunking import transcript_revision, transcript_source_id
+
+    text = f"User: {question}\n\nAssistant: {answer}"
+    source_id = transcript_source_id(client="codex", project_name=entry.project_name,
+                                     session_id=sid, source_uri=path.as_uri())
+    ref = urlencode(dict(source_id=source_id, source_revision=transcript_revision(text), exchange=1))
+    link = dict(id=str(uuid4()), project_name=entry.project_name, knowledge_id=entry.id,
+                source_kind="user_statement", locator="file:///unused/transcript_ledger.sqlite#" + ref,
+                content_sha256=digest or render_distill_exchange_windows(text, [1])[0]["content_sha256"],
+                verified_at="2026-10-22T16:00:00Z")
+    with closing(CanonicalStoreRuntime(backend.data_dir)) as store:
+        store.upsert_payload("knowledge_sources", link["id"], link)
+
+
+def test_source_read_is_explicit_bound_and_read_only(tmp_path, backend, monkeypatch):
+    entry = _seed(backend, "orchard", "Cobalt8715", "Use code Cobalt8715.")
+    path = rollout(tmp_path, "old", "Use blue", "Only in May.", archived=True, compressed=True)
+    _cite(backend, entry, path, "old", "Use blue", "Only in May.")
+    rollout(tmp_path, "elsewhere", "Use blue", "Wrong answer.")
+    before = snapshot(backend.data_dir)
+    args = dict(query="Cobalt8715", mode="auto", data_dir=backend.data_dir,
+                project_name="orchard", scope="project")
+    assert "source_cursor" not in search("Cobalt8715", data_dir=backend.data_dir)["memories"][0]
+    item, = search(**args)["memories"]
+    assert "original" not in item and item["statement"] == entry.statement
+    read = dict(args, detail="full", read_cursor=item["source_cursor"])
+    reply = search(**read)
+    turn, = reply["original"]
+    assert reply["status"] == "available" and reply["unavailable"] == 0
+    assert turn["session_id"] == "old" and turn["origin"] == "primary"
+    assert turn["messages"] == [{"role": "user", "text": "Use blue"},
+                                {"role": "assistant", "text": "Only in May."}]
+    for change in (dict(query="Cobalt"), dict(scope="all"), dict(detail="auto"),
+                   dict(mode="knowledge"), dict(read_cursor=item["source_cursor"] + "x")):
+        assert search(**{**read, **change})["status"] == "invalid"
+    monkeypatch.setenv("CODEX_THREAD_ID", "old")
+    assert search(**read)["status"] == "unavailable"
+    monkeypatch.setenv("CODEX_THREAD_ID", "active")
+    (tmp_path / "orchard/.harness-mem.toml").write_text('[capture]\nignore_session_ids=["old"]\n')
+    assert search(**read)["original"] == []
+    # SQLite readers may advance a WAL read mark in shared memory. Check
+    # the actual ledger, WAL and all other persisted bytes, plus file names.
+    after = snapshot(backend.data_dir)
+    assert before.keys() == after.keys()
+    shm = Path("transcript_ledger.sqlite-shm")
+    assert all(after[p] == before[p] for p in before if p != shm)
+
+
+def test_source_read_revalidates_links_content_and_surviving_turns(tmp_path, backend):
+    entry = _seed(backend, "orchard", "Cobalt8715", "Use code Cobalt8715.")
+    args = dict(query="Cobalt8715", mode="auto", data_dir=backend.data_dir)
+    first = rollout(tmp_path, "first", "First citation", "One.")
+    _cite(backend, entry, first, "first", "First citation", "One.")
+    old = search(**args)["memories"][0]["source_cursor"]
+    second = rollout(tmp_path, "second", "Second citation", "Two.")
+    _cite(backend, entry, second, "second", "Second citation", "Two.")
+    assert search(**args, detail="full", read_cursor=old)["status"] == "invalid"
+    current = search(**args)["memories"][0]["source_cursor"]
+    read = dict(args, detail="full", read_cursor=current)
+    assert {t["session_id"] for t in search(**read)["original"]} == {"first", "second"}
+    first.write_bytes(first.read_bytes().replace(b"One.", b"Changed."))
+    partial = search(**read)
+    assert partial["incomplete"] and partial["unavailable"] == 1
+    assert [t["session_id"] for t in partial["original"]] == ["second"]
+    second.unlink()
+    assert search(**read)["status"] == "unavailable"
+    _cite(backend, entry, first, "first", "First citation", "Changed.", digest="a" * 64)
+    read["read_cursor"] = search(**args)["memories"][0]["source_cursor"]
+    assert search(**read)["original"] == []

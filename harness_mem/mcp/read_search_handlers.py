@@ -47,6 +47,7 @@ def tool_search_memory(
     _render_response: Callable[[dict[str, Any]], Any] | None = None,
     _candidate_only: bool = False,
     _read_only_dir: Path | None = None,
+    _allow_source_read: bool = False,
 ) -> dict:
     """Read useful current facts, with whole-entry continuation for larger sets."""
     if scope not in {"all", "project"}:
@@ -62,6 +63,7 @@ def tool_search_memory(
         cursor = read_cursor
     selected_project = project_name if scope == "project" else None
     query = query.strip()
+    sources = {} if _allow_source_read and _read_only_dir is not None else None
     discovery: dict[str, Any] = {}
     source_kinds: dict[str, tuple[str, ...]] = {}
     try:
@@ -69,7 +71,7 @@ def tool_search_memory(
             from harness_mem.search.project import read_current_rows
 
             data_dir = _read_only_dir
-            rows, source_kinds = read_current_rows(data_dir, selected_project)
+            rows, source_kinds = read_current_rows(data_dir, selected_project, sources=sources)
         else:
             backend = _get_backend()
             if backend.runtime_state == "degraded_fallback" or backend.runtime_error:
@@ -97,6 +99,21 @@ def tool_search_memory(
         )
     else:
         entries = read_knowledge.browse_current_knowledge(rows, project_name=selected_project, source_kinds=source_kinds)
+
+    source_cursors = {}
+    if sources is not None:
+        from harness_mem.search.sources import read_sources, source_cursor
+
+        binding = [str(data_dir.resolve()), selected_project, query, task_context]
+        source_cursors = {
+            entry.id: source_cursor(binding, entry, sources[entry.id])
+            for entry in entries if entry.id in sources
+        }
+        if isinstance(read_cursor, str) and read_cursor.startswith("src."):
+            for entry in entries:
+                if source_cursors.get(entry.id) == read_cursor:
+                    return read_sources(data_dir, entry, sources[entry.id])
+            return {"status": "invalid", "memories": [], "reason": "Source selection changed. Search again."}
 
     parsed_parts = discovery.get("question_parts", []) if detail == "auto" and not _candidate_only else []
     multipart = bool(parsed_parts) and not _include_diagnostics and _render_response is None
@@ -155,6 +172,10 @@ def tool_search_memory(
                 page, include_project=scope == "all", include_modules=not query,
                 source_kinds=source_kinds, source_details=detail == "full",
             )
+        if source_cursors and not index:
+            for entry, memory in zip(page, memories):
+                if entry.id in source_cursors:
+                    memory["source_cursor"] = source_cursors[entry.id]
         if index and not candidate_only:
             memories = [{key: value for key, value in row.items() if key != "statement"}
                         for row in memories]

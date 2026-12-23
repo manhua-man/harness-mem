@@ -36,6 +36,7 @@ def _encode(value: Any) -> str:
 
 def read_current_rows(
     directory: Path, owner: str | None, topic: list[str] | None = None,
+    *, sources: dict[str, list[dict]] | None = None,
 ) -> tuple[list[KnowledgeEntry], dict[str, tuple[str, ...]]]:
     """Read knowledge and provenance in one snapshot, without bootstrapping a writer."""
     from harness_mem.core.schemas.knowledge import KnowledgeEntry
@@ -57,11 +58,17 @@ def read_current_rows(
             if not topic or v["module_path"][:len(topic)] == topic
         ]
         wanted = {e.id: e.project_name for e in entries if e.source_report is None}
-        origins = set(wanted.values())
-        kinds = KnowledgeStore.group_source_kinds(
-            wanted, store.list_payloads("knowledge_sources",
-                                        project_name=origins.pop() if len(origins) == 1 else None)
-        ) if wanted else {}
+        origins = {e.project_name for e in entries} if sources is not None else set(wanted.values())
+        links = store.list_payloads(
+            "knowledge_sources", project_name=next(iter(origins)) if len(origins) == 1 else None,
+        ) if origins else []
+        kinds = KnowledgeStore.group_source_kinds(wanted, links)
+        if sources is not None:
+            owners = {e.id: e.project_name for e in entries}
+            for link in links:
+                if (link.get("source_kind") in {"user_statement", "source_report"}
+                        and owners.get(link["knowledge_id"]) == link["project_name"]):
+                    sources.setdefault(link["knowledge_id"], []).append(link)
     entries.sort(key=lambda e: (e.effective_project, e.module_path, e.title, e.id))
     return entries, kinds
 

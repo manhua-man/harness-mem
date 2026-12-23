@@ -45,11 +45,13 @@ def search(
     result = tool_search_memory(
         query=query, project_name=project_name, scope=scope, task_context=task_context,
         budget_tokens=budget_tokens, detail=detail, cursor=cursor, read_cursor=read_cursor,
-        _read_only_dir=_directory(data_dir),
+        _read_only_dir=_directory(data_dir), _allow_source_read=mode == "auto",
     )
     for key in ("continuation", "retry_without_project_filter"):
         if key in result:
             result[key].pop("tool", None)
+            if mode == "auto":
+                result[key]["arguments"]["mode"] = mode
     if "message" in result:
         result["message"] = result["message"].replace("call search_memory", "call search")
     if mode != "auto" or not query.strip() or cursor is not None or read_cursor is not None:
