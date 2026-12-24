@@ -4,13 +4,17 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
+from io import BytesIO
+import json
 import os
 import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
-from harness_mem.adapters.parser import render_codex_conversation
+from harness_mem.adapters.codex_rollout import read_rollout_bytes
+from harness_mem.adapters.parser import extract_archived_text, render_codex_conversation
 from harness_mem.capture_policy import redact_private_text
 from harness_mem.commands.manual_condition_review import codex_user_span
+from harness_mem.commands.session_inventory import _unchanged
 from harness_mem.config.errors import ConfigError
 from harness_mem.mcp.distill_projection import _parse_exchanges, render_distill_exchange_windows
 from harness_mem.search.history import CodexAdapter, _conversation, _dialogue, _digest, _failure_code
@@ -84,11 +88,103 @@ def _candidates(directory, entry, source, revision, records, issue_sessions):
         if private:
             text, _ = redact_private_text(text)
         if transcript_revision(text) == revision:
-            yield sid, meta, text, dict(_dialogue(turns, private))
+            yield sid, meta, text, dict(_dialogue(turns, private)), record, turns, private
+
+
+def _same_task(record, previous, fragment):
+    """Require one closed native task with exactly this sequence of authored messages."""
+    sid, tid = record["session_id"], previous["turn_id"]
+    expected = [("user", previous["user"]), ("UserMessage", previous["user"])]
+    for turn in (previous, fragment):
+        if turn is fragment:
+            expected.append(("user", fragment["user"]))
+        for answer in turn["assistant"]:
+            expected.extend([("AgentMessage", ""), ("assistant", answer)])
+
+    events = []
+    active = complete = context = False
+    path = record["path"]
+    # Use only the admitted snapshot. Native event metadata proves ownership,
+    # but the text we return always comes from the filtered dialogue projection.
+    stamps = [(path, record["mtime_ns"], record["size_bytes"])]
+    with (BytesIO(read_rollout_bytes(path)) if path.suffix.lower() == ".zst" else path.open("rb")) as stream:
+        for line in stream:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            payload = row.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            kind = row.get("type")
+            event = payload.get("type") if kind == "event_msg" else None
+            owner = payload.get("turn_id")
+            if event == "task_started" and owner == tid:
+                if active or complete:
+                    return False
+                active = True
+                continue
+            if not active:
+                continue
+            if owner not in (None, tid) or payload.get("thread_id") not in (None, sid):
+                return False
+            if kind in ("retained_context", "session_meta") or event in (
+                "task_started", "turn_aborted", "user_message", "agent_message",
+            ):
+                return False
+            if kind == "turn_context":
+                if owner != tid:
+                    return False
+                context = True
+            elif event == "task_complete":
+                if owner != tid or not context or events != expected:
+                    return False
+                active, complete = False, True
+            elif event == "item_completed":
+                item = payload.get("item") or {}
+                author = item.get("type")
+                if author in ("UserMessage", "AgentMessage"):
+                    if owner != tid or payload.get("thread_id") != sid:
+                        return False
+                    body = extract_archived_text(item.get("content")) if author == "UserMessage" else ""
+                    events.append((author, body))
+            elif kind == "response_item" and payload.get("type") == "message":
+                role = payload.get("role")
+                if role in ("user", "assistant"):
+                    events.append((role, extract_archived_text(payload.get("content"))))
+    return complete and _unchanged(stamps)
+
+
+def _continuation(candidate, exchange):
+    """Recover only an implicit environment-only split of one real user turn."""
+    _, meta, _, dialogue, record, turns, private = candidate
+    if meta["codex_session_origin"]["kind"] != "primary" or len(exchange["user"]) != 1:
+        return None
+    user, = exchange["user"]
+    answers = exchange["assistant"]
+    if (not answers or not user.startswith("<environment_context>")
+            or not user.endswith("</environment_context>") or codex_user_span(user) != (0, 0)):
+        return None
+    indices = [i for i, turn in enumerate(turns)
+               if turn["user"] == user and turn["assistant"] == answers]
+    if len(indices) != 1 or indices[0] not in dialogue:
+        return None
+    # The zero-based fragment index is also the preceding turn's one-based number.
+    number, = indices
+    previous, fragment = turns[number - 1:number + 1]
+    if (not fragment["turn_id"].startswith("implicit-") or dialogue[number][0][0] != "user"
+            or not _same_task(record, previous, fragment)):
+        return None
+    # Reapply privacy and deduplication across the original prefix. Never change
+    # the shared dialogue, even for another citation to the same native task.
+    joined = {**previous, "assistant": previous["assistant"] + answers}
+    messages = dict(_dialogue([*turns[:number - 1], joined], private)).get(number)
+    if messages == [*dialogue[number], *(("assistant", answer) for answer in answers)]:
+        return number, messages
+    return None
 
 
 def _turns(candidate, references):
-    sid, meta, text, dialogue = candidate
+    sid, meta, text, dialogue = candidate[:4]
     windows = {w["exchange_index"]: w["content_sha256"]
                for w in render_distill_exchange_windows(text, [i for i, _ in references])}
     exchanges = _parse_exchanges(text)[1]
@@ -107,11 +203,23 @@ def _turns(candidate, references):
         matches = [n for n, msgs in dialogue.items() if cited and cited.issubset(msgs)]
         if len(matches) == 1:
             number, = matches
-            yield {
-                "session_id": sid, "time": meta.get("start_timestamp"), "turn": number,
-                "origin": meta["codex_session_origin"]["kind"],
-                "messages": [{"role": role, "text": body} for role, body in dialogue[number]],
-            }
+            messages = dialogue[number]
+        elif not matches and cited:
+            try:
+                recovered = _continuation(candidate, exchange)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                # A failed second read must not suppress other valid citations.
+                continue
+            if not recovered:
+                continue
+            number, messages = recovered
+        else:
+            continue
+        yield {
+            "session_id": sid, "time": meta.get("start_timestamp"), "turn": number,
+            "origin": meta["codex_session_origin"]["kind"],
+            "messages": [{"role": role, "text": body} for role, body in messages],
+        }
 
 
 def read_sources(directory, entry, links):

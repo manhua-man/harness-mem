@@ -364,3 +364,135 @@ def test_citation_read_reports_only_selected_session_failure(tmp_path, backend):
     assert result["unavailable"] == 1 and not result["original"]
     assert result["issues"] == {"invalid_jsonl": 1}
     assert result["issue_sessions"] == {"invalid_jsonl": ["cited"]}
+
+
+def _split_citation(tmp_path, *, compressed=False, fault=None):
+    from types import SimpleNamespace
+    from urllib.parse import urlencode
+
+    from harness_mem.search import sources
+    from harness_mem.transcript_chunking import source_uri_from_path, transcript_revision, transcript_source_id
+
+    def event(name, **kwargs):
+        return {"type": "event_msg", "payload": {"type": name, "turn_id": "real", **kwargs}}
+
+    def completed(author, **kwargs):
+        return event("item_completed", thread_id="split", item={"type": author, **kwargs})
+
+    env = "<environment_context>workspace</environment_context>"
+    prompt = message("user", "What shipped?", None)
+    context = {"type": "turn_context", "payload": {"turn_id": "real"}}
+    proof = completed("AgentMessage")
+    end = event("task_complete")
+    if fault == "thread":
+        proof["payload"]["thread_id"] = "foreign"
+    if fault == "task":
+        proof["payload"]["turn_id"] = "other"
+    if fault == "aborted":
+        end = event("turn_aborted")
+    if fault == "missing":
+        proof = event("token_count")
+    if fault == "another_user":
+        proof = completed("UserMessage", content=prompt["payload"]["content"])
+    rows = [
+        event("task_started"), context, prompt, completed("UserMessage", content=prompt["payload"]["content"]),
+        completed("AgentMessage"), message("assistant", "Checking.", None),
+        {"type": "compacted", "payload": {}}, context, message("user", env, None),
+        completed("AgentMessage"), message("assistant", "Checked.", None), proof,
+        message("assistant", "The preview shipped.", None), end,
+        message("user", "The preview shipped.", "later"), message("assistant", "Correct.", "later"),
+    ]
+    path = rollout(tmp_path, "split", "Intro", "Hello", extra=rows, compressed=compressed)
+    entry = SimpleNamespace(project_name="orchard", source_report=None)
+    source = transcript_source_id(client="codex", project_name=entry.project_name, session_id="split",
+                                  source_uri=source_uri_from_path(path))
+    text = ("User: Intro\n\nAssistant: Hello\n\nUser: What shipped?\n\nAssistant: Checking.\n\n"
+            f"User: {env}\n\nAssistant: Checked.\n\nAssistant: The preview shipped.\n\n"
+            "User: The preview shipped.\n\nAssistant: Correct.")
+    links = []
+    for window in sources.render_distill_exchange_windows(text, [2, 3, 4]):
+        ref = urlencode(dict(source_id=source, source_revision=transcript_revision(text),
+                             exchange=window["exchange_index"]))
+        links.append(dict(locator="file:///unused#" + ref, content_sha256=window["content_sha256"]))
+    return entry, links
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_only_missing_citation_recovers_same_task_after_environment(tmp_path, monkeypatch, compressed):
+    from harness_mem.search import sources
+
+    entry, links = _split_citation(tmp_path, compressed=compressed)
+    before = snapshot(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(sources, "_continuation", lambda *_: pytest.fail("unexpected fallback"))
+        normal = sources.read_sources(tmp_path, entry, links[:1])
+        assert normal["unavailable"] == 0
+        bad = sources.read_sources(tmp_path, entry, [{**links[1], "content_sha256": "wrong"}])
+        assert bad["unavailable"] == 1
+    result = sources.read_sources(tmp_path, entry, links)
+    assert not result["unavailable"]
+    first, recovered, last = result["original"]
+    assert [first] == normal["original"] and [first["turn"], recovered["turn"], last["turn"]] == [2, 2, 4]
+    assert [m["text"] for m in first["messages"]] == ["What shipped?", "Checking."]
+    assert recovered["messages"] == [
+        {"role": "user", "text": "What shipped?"}, {"role": "assistant", "text": "Checking."},
+        {"role": "assistant", "text": "Checked."}, {"role": "assistant", "text": "The preview shipped."},
+    ]
+    assert snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("fault", ["thread", "task", "aborted", "missing", "another_user"])
+def test_unproven_continuation_keeps_other_citations(tmp_path, fault):
+    from harness_mem.search import sources
+
+    entry, links = _split_citation(tmp_path, fault=fault)
+    result = sources.read_sources(tmp_path, entry, links)
+    assert result["unavailable"] == 1 and result["incomplete"]
+    assert [item["turn"] for item in result["original"]] == [2, 4]
+
+
+def test_ambiguous_sources_never_use_continuation(tmp_path, monkeypatch):
+    from harness_mem.search import sources
+
+    entry, links = _split_citation(tmp_path)
+    normal = sources._dialogue
+
+    def repeated(turns, private):
+        yield from normal(turns, private)
+        for number in (5, 6):
+            yield number, [("assistant", "Checked."), ("assistant", "The preview shipped.")]
+
+    monkeypatch.setattr(sources, "_dialogue", repeated)
+    monkeypatch.setattr(sources, "_continuation", lambda *_: pytest.fail("ambiguous match"))
+    result = sources.read_sources(tmp_path, entry, links[1:2])
+    assert result["unavailable"] == 1 and not result["original"]
+
+
+def test_continuation_requires_unchanged_source(tmp_path, monkeypatch):
+    from harness_mem.search import sources
+
+    entry, links = _split_citation(tmp_path)
+    original = sources._same_task
+
+    def changed(record, previous, fragment):
+        with record["path"].open("ab") as stream:
+            stream.write(b"{}\n")
+        return original(record, previous, fragment)
+
+    monkeypatch.setattr(sources, "_same_task", changed)
+    result = sources.read_sources(tmp_path, entry, links)
+    assert result["unavailable"] == 1 and [item["turn"] for item in result["original"]] == [2, 4]
+
+
+def test_continuation_read_failure_is_local(tmp_path, monkeypatch):
+    from harness_mem.search import sources
+
+    entry, links = _split_citation(tmp_path, compressed=True)
+
+    def unreadable(path):
+        raise PermissionError("private path")
+
+    monkeypatch.setattr(sources, "read_rollout_bytes", unreadable)
+    result = sources.read_sources(tmp_path, entry, links)
+    assert result["unavailable"] == 1 and [item["turn"] for item in result["original"]] == [2, 4]
+    assert "private path" not in str(result)
