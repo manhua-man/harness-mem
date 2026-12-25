@@ -10,6 +10,8 @@
 
 从 [v0.4.2](https://github.com/manhua-man/harness-mem/releases/tag/v0.4.2) 起，Agent 可以在查到知识后按需回读所引用的 Codex 原始对话，也可以跨会话补查。升级安装包时，请同步更新宿主中的两份 Skill。
 
+从 v0.5.0 起，Codex 可以[按批整理结束的会话](docs/features/distill.md#codex-自动批量整理)。启用时自行设置每批场数和最长等待秒数。后台 Agent 负责判断保存哪些知识，新会话仍由前台 Agent 决定何时检索。
+
 ## 跨项目和跨宿主使用
 
 本地 Python 包 `harness_mem` 提供整理和检索能力。默认知识库位于当前用户的 `~/.harness-mem/data`，Search 默认跨项目读取。不同 Agent 或 Python 程序只要使用同一数据目录，就能检索同一份已整理的知识。
@@ -18,4 +20,4 @@
 
 发起整理的 Agent 和产生原对话的工具可以不同。例如，在 Codex 中可以整理本机 Claude Code 的历史。可读取的原文格式由[会话适配器](harness_mem/adapters)决定。源码安装与开发入口见 [AGENTS.md](AGENTS.md)。
 
-用户始终和当前 Agent 对话。会话正文、知识和检查点由本地运行时管理。两条工作流都无需后台语义模型。具体行为见 [整理](docs/features/distill.md) 和 [检索](docs/features/search.md)。
+用户始终和当前 Agent 对话。会话正文、知识和检查点由本地运行时管理。手动整理和检索都由当前 Agent 按需发起。具体行为见 [整理](docs/features/distill.md) 和 [检索](docs/features/search.md)。

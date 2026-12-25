@@ -1,6 +1,6 @@
 [project]
 name = "harness-mem"
-version = "0.4.4"
+version = "0.5.0"
 description = "Local-first, auditable, pluggable Agent memory backend"
 requires-python = ">=3.9"
 dependencies = [
