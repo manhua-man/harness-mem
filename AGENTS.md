@@ -18,3 +18,11 @@ harness-mem 给宿主 Agent 提供两项本地能力。项目版本与构建依�
 在仓库根目录和目标 Python 虚拟环境中，维护者可用 `python -m pip install ".[dev]"` 安装本地源码和开发依赖；从源码构建需要 Rust 与平台编译工具链。宿主需要同时能发现 Skill 和导入 Python 包。wheel 与 sdist 随包携带两份 Skill，宿主的 Skill 搜索路径按实际集成配置。
 
 运行 `python -m pytest -q code/tests/test_agent_manual_distill.py code/tests/test_global_memory_defaults.py code/tests/test_search_history.py` 检查手工整理、全项目检索与原文检索。手动验证原文检索时，请分别隔离 `CODEX_HOME` 和 `HARNESS_MEM_DATA_DIR`。[CI](.github/workflows/public-smoke.yml) 记录构建与回归命令，[结果合同](.codex/outcomes.json) 维护运行探针。用户步骤见 [README](README.md)，协作与体验约定见 [CLAUDE.md](CLAUDE.md) 和 [DESIGN.md](DESIGN.md)。
+
+## 迭代记录
+
+[harness-mem 演进与决策记录](docs/iteration/harness-mem-evolution.md)
+
+- 迭代前阅读与当前任务相关的历史章节，确认已有基线、过去的取舍和未解决问题。
+- 如果重新采用曾经放弃的方案，说明哪些前提或证据发生了变化。
+- 迭代结束后，由主线程根据实际结果更新相关记录，并核对数据和证据来源。
