@@ -3,7 +3,7 @@ from copy import deepcopy
 import pytest
 
 from harness_mem.commands.session_inventory import completion_proven
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.storage.manual_batch_store import ManualBatchStore
 from test_manual_session_flow import manual_fixture as manual_fixture
 

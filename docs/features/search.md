@@ -6,9 +6,9 @@
 
 | `search` 参数 | 使用场景 |
 | --- | --- |
-| `mode="auto"` | 聊天中回忆决定时的默认用法。先查知识，未命中或库不可用时查本机 Codex 会话，保留 `knowledge_status`。复合问题在一页内读齐知识且发现未命中的分问时，保留知识并自动补查这些分问，用 `history_query` 展开原文。其余内容缺口由 Agent 判断后补查。 |
+| `mode="auto"` | 兼容旧版组合检索。先查知识，未命中或库不可用时查本机 Codex 会话，保留 `knowledge_status`。复合问题在一页内读齐知识且发现未命中的分问时，保留知识并自动补查这些分问，用 `history_query` 展开原文。其余内容缺口由 Agent 判断后补查。 |
 | `mode="history"` | 直接找以前的原话或定位会话，不要求打开过、导入过或提炼过。 |
-| `mode="knowledge"` | 只查已保存的知识。已有 Python 调用省略 `mode` 时保持此行为。 |
+| `mode="knowledge"` | 日常由 Agent 自主决定是否调用，仅查已保存的知识。Python 调用省略 `mode` 时保持此行为。 |
 
 三种方式默认跨项目。限定单一项目用 `scope="project", project_name=项目名`。原文按来源工作区归属，知识按保存时的归属。同名目录可能有不同的项目名，按结果里的 `project_name` 区分。
 
@@ -46,7 +46,7 @@ if page["history"]:
 
 ## 按知识回读原文
 
-在 `mode="auto"` 下，带有对话引用的知识可返回 `source_cursor`。当需要核对该条知识的出处时，保持查询、范围、上下文和数据目录不变。例如，已选中某条 `item` 后可以这样读取。
+v0.5.3 新保存的知识只有正文，不会产生来源游标。对于旧库，在 `mode="auto"` 下，带有对话引用的知识可返回 `source_cursor`。当需要核对该条知识的出处时，保持查询、范围、上下文和数据目录不变。例如，已选中某条 `item` 后可以这样读取。
 
 ```python
 if item.get("source_cursor"):

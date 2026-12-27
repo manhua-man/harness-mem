@@ -7,7 +7,7 @@ import json
 
 from harness_mem.adapters.native_tool_evidence import _tool_records, paired_tool_records
 from harness_mem.agent_runtime import agent_backend
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from test_authored_distill import _message, _open, _rewrite
 from test_compressed_codex_evidence import PERIOD, _write, archive as archive
 

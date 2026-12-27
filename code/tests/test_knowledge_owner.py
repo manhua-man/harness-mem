@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from harness_mem.agent_runtime import agent_backend
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.search import list_projects, read_project, search
 from test_authored_distill import _message, _open, _rewrite
 from test_compressed_codex_evidence import REPORT, _write, archive as archive

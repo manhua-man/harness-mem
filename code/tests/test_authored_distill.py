@@ -15,7 +15,7 @@ import pytest
 import zstandard as zstd
 
 from harness_mem.agent_runtime import agent_backend
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.search import search
 from test_compressed_codex_evidence import REPORT, _write, archive as archive
 from test_manual_session_flow import manual_fixture as manual_fixture
@@ -45,7 +45,7 @@ def test_manual_save_does_not_load_dream_or_automatic_execution(archive):
     # in a clean process, including the first callback through the MCP facade.
     subprocess.run([sys.executable, "-c", """
 import sys
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 d = Distill()
 rows = d.sessions(clients=["codex"], archived_only=True)["sessions"]
 page = d.open(sessions=rows, archived_only=True)

@@ -12,7 +12,7 @@ import time
 import pytest
 import zstandard as zstd
 
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.native_source_cleanup import apply_native_source_cleanup, plan_native_source_cleanup
 from harness_mem.search import search
 from harness_mem.storage.transcript_store import TranscriptStore

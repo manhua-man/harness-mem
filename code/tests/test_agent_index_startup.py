@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from harness_mem.core.schemas.observation import Observation
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.search import search
 from harness_mem.storage.canonical_store import CanonicalStoreRuntime
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend

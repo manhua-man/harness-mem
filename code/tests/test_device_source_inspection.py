@@ -283,7 +283,7 @@ def test_claude_manual_selection_proves_authors_among_host_records(tmp_path, mon
     from harness_mem.agent_runtime import agent_backend
     from harness_mem.commands.evidence_admission import source_report_speaker_excerpt
     from harness_mem.core.schemas.knowledge import EvidenceRef
-    from harness_mem.distill import Distill
+    from harness_mem.distill import LegacyDistill as Distill
     from harness_mem.mcp.distill_handlers import _load_distill_exchange_windows
 
     root = tmp_path / "work"

@@ -9,7 +9,7 @@ from harness_mem.adapters.parser import parse_codex_archive_jsonl_session, rende
 from harness_mem.adapters.source_inspection import classify_records
 from harness_mem.commands.evidence_admission import validate_candidate_evidence
 from harness_mem.core.schemas import EvidenceRef
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend
 from test_compressed_codex_evidence import archive as archive
 

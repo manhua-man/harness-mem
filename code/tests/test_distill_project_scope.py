@@ -9,7 +9,7 @@ import time
 import pytest
 
 from harness_mem.adapters.source_inspection import normalized_root
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.search import search
 from harness_mem.storage.transcript_store import TranscriptStore
 

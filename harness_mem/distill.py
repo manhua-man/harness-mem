@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from harness_mem.agent_runtime import agent_backend
+from harness_mem.commands import knowledge_pages
 from harness_mem.commands.manual_distill import manual_job_guard
 from harness_mem.commands.manual_notes import acknowledge, find_passages, reading_page, save_notes
 from harness_mem.commands.note_source import NoteSource, ReviewNeeded
@@ -31,7 +32,7 @@ def _page(backend, page):
     return NoteSource(backend, job), int(index), batch
 
 
-class Distill:
+class LegacyDistill:
     """All progress lives in the selected data directory, across Agent invocations."""
 
     def __init__(self, data_dir: str | Path | None = None):
@@ -114,3 +115,53 @@ class Distill:
             return tool_prepare_session_distill(
                 batch_id=batch_id, cleanup_processed=True, apply_cleanup=apply,
             )
+
+
+class Distill:
+    """Read native pages on demand and persist only the Agent's final knowledge."""
+
+    def __init__(self, data_dir: str | Path | None = None):
+        self.data_dir = Path(data_dir) if data_dir is not None else resolve_default_data_dir()
+
+    source = LegacyDistill.source
+
+    def sessions(
+        self, *, project_root: str | None = None, clients: list[str] | None = None,
+        project_name: str | None = None, archived_only: bool = False, batch_id: str | None = None,
+    ) -> dict:
+        if batch_id and batch_id.startswith(knowledge_pages.PREFIX):
+            return knowledge_pages.status(self.data_dir, batch_id)
+        result = LegacyDistill.sessions(self, project_root=project_root, clients=clients,
+                                        project_name=project_name, archived_only=archived_only, batch_id=batch_id)
+        return result if batch_id else knowledge_pages.annotate(self.data_dir, result)
+
+    def open(
+        self, *, sessions: list[dict] | None = None, batch_id: str | None = None,
+        project_root: str | None = None, archived_only: bool = False,
+        pause: bool = False, continue_batch: bool = False, retry_failures: bool = False,
+    ) -> dict:
+        if batch_id and not batch_id.startswith(knowledge_pages.PREFIX):
+            raise ValueError("legacy batch: inspect its status, then select native sessions for new work")
+        return knowledge_pages.open_batch(self, sessions, batch_id, project_root, archived_only,
+                                          pause, continue_batch)
+
+    def save(self, page: str | dict, notes: list[dict]) -> dict:
+        """Commit final notes for this page, including an empty list to skip."""
+        return knowledge_pages.action(self, page["page"] if isinstance(page, dict) else page, notes=notes)
+
+    def advance(self, page: str | dict) -> dict:
+        """Skip an intermediate page only when it has no lasting knowledge."""
+        token = page["page"] if isinstance(page, dict) else page
+        self.save(token, [])
+        return self.open(batch_id=token.split(":")[0])
+
+    def find(self, page: str | dict, query: str, *, where: str = "conversation", offset: int = 0) -> dict:
+        """Look up a passage on this page or search existing knowledge on demand."""
+        return knowledge_pages.action(self, page["page"] if isinstance(page, dict) else page,
+                                      query=query, where=where, offset=offset)
+
+    def cleanup(self, batch_id: str, *, apply: bool = False) -> dict:
+        """Knowledge-only batches do not authorize deletion of native files."""
+        if batch_id.startswith(knowledge_pages.PREFIX):
+            return {"success": False, "error": "no_source_deletion_for_knowledge_batches"}
+        return LegacyDistill(self.data_dir).cleanup(batch_id, apply=apply)

@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_agent_has_one_way_to_read_and_author_notes():
     public = {name for name in vars(Distill) if not name.startswith("_")}
     assert public == {"sessions", "source", "open", "advance", "find", "save", "cleanup"}
-    signature(Distill.save).bind(None, "page", [], session_notes=["Today only."], pending=["Check later."])
+    assert set(signature(Distill.save).parameters) == {"self", "page", "notes"}
     signature(Distill.save).bind(None, "page", [{"title": "Policy", "text": "Keep attributable records."}])
     assert not {"semantic_review", "lease_owner", "memory_points"} & signature(Distill.save).parameters.keys()
 

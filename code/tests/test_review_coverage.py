@@ -9,7 +9,7 @@ import pytest
 
 from harness_mem.agent_runtime import agent_backend
 from harness_mem.commands.note_source import NoteSource
-from harness_mem.distill import Distill
+from harness_mem.distill import LegacyDistill as Distill
 from harness_mem.search import search
 from test_authored_distill import _message, _open, _rewrite
 from test_compressed_codex_evidence import _write, archive as archive
