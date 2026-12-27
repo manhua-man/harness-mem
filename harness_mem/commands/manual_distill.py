@@ -72,6 +72,9 @@ def manual_job_guard(backend: Any, job: SessionDistillJob, *, check_archive: boo
 
 def _manual_job_block(backend: Any, job: SessionDistillJob, *, check_archive: bool = True,
                       reading_completion: bool = False, batch_id: str | None = None) -> str | None:
+    from harness_mem.commands.knowledge_legacy import blocked_by_current
+    if blocked_by_current(Path(backend.data_dir), job):
+        return "batch_paused"
     if not (job.manual_only or job.retain_source):
         # A paused selection can already cover an unbound revision.
         return paused_batch_error(backend, job)
@@ -318,7 +321,7 @@ def _handoffs_require_native_evidence(backend: Any, preserved: dict, actions: An
                for identity in preserved["handoffs"])
 
 
-def _project_batch(manifest: dict, jobs: dict[str, SessionDistillJob], entries: dict[str, dict], *, proof_jobs: list[SessionDistillJob] | None = None, handoffs: list[dict] | None = None) -> dict:
+def _project_batch(manifest: dict, jobs: dict[str, SessionDistillJob], entries: dict[str, dict], *, proof_jobs: list[SessionDistillJob] | None = None, handoffs: list[dict] | None = None, resumed: dict | None = None) -> dict:
     statuses: list[dict] = []
     result_points: list[dict] = []
     empty_reasons: list[str] = []
@@ -332,6 +335,8 @@ def _project_batch(manifest: dict, jobs: dict[str, SessionDistillJob], entries: 
         status = "skipped" if skipped else "blocked" if reason else "pending"
         if not reason and job is not None:
             status = "completed" if job.id in proven else "needs_verification" if job.status == "completed" else job.status
+        if not reason and resumed and ref in resumed:
+            status = resumed[ref]
         statuses.append({"reference_id": ref, "status": status, **({"reason": reason} if reason else {}),
                          **(deferred_review(job) if job is not None and status == "completed"
                             and manifest["state"] == "active" else {})})
@@ -404,6 +409,7 @@ def inspect_manual_batch(
     root_text = str(project_root) if project_root is not None else ""
     manifest = ManualBatchStore(data_dir).load(batch_id, project_name, root_text)
     jobs: dict[str, SessionDistillJob] = {}
+    resumed = {}
     proof_jobs: list[SessionDistillJob] = []
     if (data_dir / "transcript_ledger.sqlite").is_file():
         with closing(TranscriptStore(data_dir, read_only=True)) as ledger:
@@ -411,10 +417,17 @@ def inspect_manual_batch(
                 job_id = manifest["bindings"].get(ref["reference_id"])
                 if job_id is None:
                     continue
+                if job_id.startswith("notes-"):
+                    from harness_mem.commands.knowledge_legacy import native_status
+                    resumed[ref["reference_id"]] = native_status(data_dir, manifest, ref)
+                    continue
                 job = ledger.get_distill_job(job_id)
                 if job is None or not _same_job_scope(job, manifest, ref, ledger):
                     raise ValueError("batch job binding no longer matches the selected project revision")
                 jobs[job.id] = job
+                if job.promotion_summary.get("knowledge_only"):
+                    from harness_mem.commands.knowledge_legacy import verified
+                    resumed[ref["reference_id"]] = "completed" if verified(data_dir, job) else "needs_verification"
             proof_jobs = [job for job in ledger.list_distill_jobs(project_name=project_name if project_root is not None else None)
                           if project_root is None or normalized_root(job.project_root) == normalized_root(project_root)
                           or job.id in jobs]
@@ -422,7 +435,7 @@ def inspect_manual_batch(
     if canonical_store_path(data_dir).is_file():
         with closing(CanonicalStoreRuntime(data_dir, read_only=True)) as store:
             handoffs = store.list_payloads("task_handoffs", project_name=project_name if project_root is not None else None)
-    payload = _project_batch(manifest, jobs, current_entries(data_dir, project_name if project_root is not None else None), proof_jobs=proof_jobs, handoffs=handoffs)
+    payload = _project_batch(manifest, jobs, current_entries(data_dir, project_name if project_root is not None else None), proof_jobs=proof_jobs, handoffs=handoffs, resumed=resumed)
     if check_new:
         inventory = collect_session_inventory(data_dir, project_root=project_root, project_name=project_name,
                                               clients=sorted({ref["client"] for ref in manifest["sessions"]}), lightweight=True)
@@ -1003,7 +1016,7 @@ def prepare_manual_batch(
     backend: Any, *, project_name: str, project_root: Path | None, batch_id: str | None,
     sessions: list[dict] | None, prepare: Callable[..., dict], prepare_options: dict,
     retry_failures: bool = False, pause: bool = False, continue_batch: bool = False,
-    archived_only: bool = False,
+    archived_only: bool = False, knowledge_only: bool = False,
 ) -> dict:
     """Prepare exactly one selected job; the active Agent supplies all semantics."""
     store = ManualBatchStore(backend.data_dir)
@@ -1086,6 +1099,9 @@ def prepare_manual_batch(
             if manifest["state"] == "stopped":
                 return _retained_hold(manifest, error="batch_stopped")
             manifest = store.pause(batch_id, project_name, root_text)
+            if knowledge_only:
+                from harness_mem.commands.knowledge_legacy import set_native_pause
+                set_native_pause(backend.data_dir, manifest, True)
             paused = inspect_manual_batch(
                 Path(backend.data_dir), project_name=project_name, project_root=project_root,
                 batch_id=batch_id, check_new=False,
@@ -1097,6 +1113,9 @@ def prepare_manual_batch(
             manifest = store.retry_verified_handoff(manifest)
             retry_failures = False
         if continue_batch and manifest["state"] == "paused":
+            if knowledge_only:
+                from harness_mem.commands.knowledge_legacy import set_native_pause
+                set_native_pause(backend.data_dir, manifest, False)
             manifest = store.resume_paused(batch_id, project_name, root_text)
         if manifest["state"] == "paused":
             held = inspect_manual_batch(
@@ -1113,6 +1132,12 @@ def prepare_manual_batch(
             if ref in manifest["failures"] or ref in manifest.get("skipped", {}):
                 continue
             job_id = manifest["bindings"].get(ref)
+            if job_id and job_id.startswith("notes-"):
+                from harness_mem.commands.knowledge_legacy import native_page
+                packet = native_page(backend.data_dir, manifest, reference, retry_failures)
+                if packet is not None:
+                    return packet
+                continue
             job = backend.transcript_store.get_distill_job(job_id) if job_id else None
             if job_id and (job is None or not _same_job_scope(job, manifest, reference, backend.transcript_store)):
                 store.record_failure(batch_id, project_name, root_text, ref, "job_scope_or_revision_changed", stop_batch=True)
@@ -1152,6 +1177,12 @@ def prepare_manual_batch(
                             store.record_failure(batch_id, project_name, root_text, ref, "selected_source_unreadable")
                             continue
                     if job is None and native is not None:
+                        if knowledge_only:
+                            from harness_mem.commands.knowledge_legacy import bind_native
+                            packet = bind_native(backend.data_dir, manifest, reference, row)
+                            if packet is not None:
+                                return packet
+                            continue
                         try:
                             synced = asyncio.run(persist_inspected_session(
                                 backend, native, project_name=row.get("project_name", project_name),
@@ -1173,7 +1204,7 @@ def prepare_manual_batch(
                     if device_scope else None,
                 )
             cleaned = job.source_cleanup_status == "deleted"
-            if not cleaned and job.status != "completed":
+            if not cleaned and job.status != "completed" and not knowledge_only:
                 # An archived/moved native file can have exactly the same
                 # captured dialogue as an existing job. Reuse that job, but
                 # still reopen the inspected native bytes through the common
@@ -1249,6 +1280,13 @@ def prepare_manual_batch(
             if not cleaned:
                 job = backend.transcript_store.reserve_manual_distill_job(job.id)
                 backend.transcript_store.retain_distill_source(job.id)
+            if job.status == "completed" and job.semantic_review.get("_knowledge_receipt"):
+                from harness_mem.commands.knowledge_legacy import finish_receipt, verified
+                if not verified(backend.data_dir, job):
+                    return {"success": False, "batch_id": batch_id, "error": "completed_job_needs_verification"}
+                if not job.completion_disposition:
+                    finish_receipt(backend.transcript_store, job)
+                continue
             entries = current_entries(Path(backend.data_dir), job.project_name)
             project_jobs = [value for value in backend.transcript_store.list_distill_jobs(project_name=job.project_name)
                             if normalized_root(value.project_root) == normalized_root(job.project_root)

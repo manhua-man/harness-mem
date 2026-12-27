@@ -1,6 +1,6 @@
 # Distill · 整理已结束的会话
 
-选择要整理的已结束会话。Agent 按原生会话的内容和项目判断哪些信息会影响今后的任务。每条知识单独成文，保留必要条件、数字、例外、用户纠正和验证范围。旧知识只按需查询。保存时不再做二次合并，不附会话编号、原话、引文、证据链接、会话总结或待办。
+选择要整理的已结束会话。Agent 按原生会话的内容和项目判断哪些信息会影响今后的任务。每条知识单独成文，保留必要条件、数字、例外、用户纠正和验证范围。每场首末页提供最多五条相关旧知识，可按需继续查找。保存时不再做二次合并，不附会话编号、原话、引文、证据链接、会话总结或待办。
 
 ## 手工整理
 
@@ -11,21 +11,28 @@ from harness_mem.distill import Distill
 
 d = Distill()
 page = d.open(sessions=rows)
-# 阅读 page["content"]，按本页内容决定要点。没有长期知识时传 notes=[]。
-receipt = d.save(page, notes=[{
-    "project": "示例项目", "title": "离线导出格式",
-    "text": "默认导出为 JSON。仅在合作方使用旧版工具时改为 CSV。"
-}])
-page = d.open(batch_id=page["batch_id"])
+# 逐页通读。非末页只记阅读进度，末页核对后续纠正和已有决定。
+while page.get("page") and not page["last"]:
+    page = d.advance(page)
+if page.get("page"):
+    receipt = d.save(page, notes=[{
+        "title": "导出格式",
+        "topic": ["导出", "合作方"],
+        "text": "默认导出为 JSON。仅在合作方使用旧版工具时改为 CSV。"
+    }])
+    if receipt.get("readback_verified"):
+        page = d.open(batch_id=page["batch_id"])
 ```
 
-每页最多 56,000 字符。重复阅读和保存，直到返回 `status="completed"`。用 `d.find(page, 关键词)` 核对本页，或用 `where="knowledge"` 查已存知识。用原批次号和 `pause=True` 暂停，`continue_batch=True` 恢复。来源变更或不可用时停止该页，重新选择稳定的版本。失去回执后可原样重试。完全相同的项目、标题及正文只写一次。
+每页最多 24,000 字符。用 `advance(page, note=...)` 暂存简短阅读要点，结束后清空。用 `d.find(page, 关键词, where="conversation")` 查整场发言，`tools` 查操作，`knowledge` 查当前项目。用返回的 `more` 作为下一次 `offset`。手工可以用相对项目路径核对文件，后台禁止文件参数。整场读完才提交。改写可传临时 `quote` 核对发言人、限定条件和操作，正文不要夹带引文标记。自动检查只能发现部分矛盾，语义判断仍由 Agent 负责。
 
-`store_v2/canonical.sqlite` 保存最终知识及事务元数据。`distill-progress.sqlite` 记录批次与处理位置，未完成时保留重新定位原生会话所需的字段，完成即清空相应定位信息。它不保存对话内容。已启用的批处理队列继续保存事件编号、文件位置和处理状态，用于等待与防重。原始记录仍由宿主管理。新版批次不提供原始文件删除操作。
+同一事实再次出现时确认已有条目。使用旧条目的 `choice` 作为 `replace` 并填写 `why` 才能替换。不同条件确需并存可设 `keep_both=True`。同次重复、归属异常、正文多行、引文无法核实都会要求复核。无知识可保存时用 `notes=[]` 和 `outcome` 说明原因。明确提供的结果、会话备注、待办与冲突单独写到数据目录的 `distill-notes/`，不参与检索。知识写入使用 `store_v2/canonical.sqlite`。回执的 `saved` 是实际变更数，`confirmed` 是确认数，重试原请求不会重复计数。
+
+用原批次号和 `pause=True` 暂停，`continue_batch=True` 恢复。共享同一会话的其他批次也须等待。来源变更时重新选择稳定版本。完成后检查对应知识及交接，出现 `needs_verification` 先核对缺失的数据，再用 `retry_failures=True` 复核。进度库 `distill-progress.sqlite` 保存项目绑定、批次、版本摘要与待处理定位信息。自动队列还需要事件编号、文件位置和状态。新版批次不提供原文删除操作。
 
 ## 升级边界
 
-安装时不迁移旧数据，不删除旧引用或台账。旧知识可继续检索，旧批次可查询状态。开始新整理请从原生会话重新选择，不要把旧版带引用的写入参数传给新版。旧版回退前先停掉正在处理的任务，旧版无法接续新版页面进度。
+安装不迁移数据。仅有旧 JSON 的目录须先显式迁移。旧知识仍可检索，旧批次通过原 `batch_id` 继续。只有旧提名需要 `decisions`。已冻结的旧任务使用原有资料，未打开成员转入纯知识流程。显式替换旧知识时移除失效的旧来源关联。0.5.3 无完成凭据的历史进度不能自动证明成功。重新选择后先核对已有知识。旧版无法接续新版页面进度。
 
 ## Codex 自动批量整理
 

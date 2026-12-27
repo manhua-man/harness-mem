@@ -1,15 +1,14 @@
 """Bind completed desktop commands to their own line in a disposable rollout."""
 from __future__ import annotations
 
-import asyncio
 from hashlib import sha256
 import json
 
 from harness_mem.adapters.native_tool_evidence import _tool_records, paired_tool_records
-from harness_mem.agent_runtime import agent_backend
-from harness_mem.distill import LegacyDistill as Distill
+from harness_mem.distill import Distill
+from harness_mem.search import search
 from test_authored_distill import _message, _open, _rewrite
-from test_compressed_codex_evidence import PERIOD, _write, archive as archive
+from test_compressed_codex_evidence import PERIOD, _pure_entries, _write, archive as archive
 
 
 def _event(key, output, *, thread="local", **fields):
@@ -41,6 +40,10 @@ def test_find_save_and_reopen_same_line_command_results(archive):
     assert test["native_item_type"] == "CommandExecution" and test["exit_code"] == 0
     probe_row, = d.find(page, "0.985", where="tools")["matches"]
     assert probe_row["result"] == probe and probe_row["choice"] != test["choice"]
+    for row, line, key in ((test, first, "exec-tests"), (probe_row, first + 1, "exec-probe")):
+        assert row["choice"] == sha256(f"{digest}:{line}:{key}".encode()).hexdigest()[:16]
+        assert row["native_item_type"] == "CommandExecution"
+        assert row["status"] == "completed" and row["exit_code"] == 0
     op = {"result": "24 passed", "for": "tests passed", "as": "execution", "call": "cargo test"}
     note = {"title": "Ribbon test result", "text": report, "quote": [
         report, op, {"result": probe, "for": "completed at 98.5%", "choice": probe_row["choice"]},
@@ -51,22 +54,15 @@ def test_find_save_and_reopen_same_line_command_results(archive):
     result = Distill().save(page, [note])
     assert result["success"] and result["readback_verified"], result
     assert Distill().save(page, [note])["idempotent_replay"]
-    with agent_backend(d.data_dir) as backend:
-        store = backend.structured_store.knowledge_store
-        entry, = asyncio.run(store.list_entries(page["project"]))
-        source, = asyncio.run(store.list_sources(entry.id))
-        operations = [binding for binding in source.bindings if binding.target == "operation"]
-        assert len(operations) == 2
-        for line, binding, quote in zip((first, first + 1), operations, ("24 passed", probe)):
-            trace = binding.native_trace
-            assert trace["native_sha256"] == digest
-            assert trace["call_line"] == trace["result_line"] == line
-            assert trace["native_item_type"] == "CommandExecution"
-            assert trace["status"] == "completed" and trace["exit_code"] == 0
-            assert binding.quote_sha256 == sha256(quote.encode()).hexdigest()
-        assert operations[0].start == output.index("24 passed")
-        assert operations[0].native_trace["observed_as"] == "execution"
-        assert operations[1].native_trace["observed_as"] == "inspection"
+    entry, = _pure_entries(d.data_dir)
+    assert report in entry["statement"]
+    memory, = search("Ribbon test result", detail="full", data_dir=d.data_dir)["memories"]
+    assert memory["statement"] == entry["statement"] and "source" not in memory
+    assert sha256(path.read_bytes()).hexdigest() == digest
+    for artifact in d.data_dir.rglob("*"):
+        if artifact.is_file():
+            data = artifact.read_bytes()
+            assert b"24 passed" not in data and probe.encode() not in data
 
 
 def test_ineligible_events_and_ambiguous_ids_do_not_supply_evidence(archive):

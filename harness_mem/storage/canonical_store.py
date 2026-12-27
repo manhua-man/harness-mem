@@ -421,11 +421,29 @@ class CanonicalStoreRuntime:
                 )
         return int(cursor.rowcount or 0) > 0
 
+    def data_version(self) -> int:
+        """Compare on this connection only to detect other writers during review."""
+        with self._lock:
+            return int(self._conn.execute("PRAGMA data_version").fetchone()[0])
+
+    def knowledge_replacements(self) -> list[dict]:
+        """Read content-free predecessor links only when a completed version differs."""
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT binding.value FROM canonical_transaction_records AS tx,
+                    json_each(tx.result_json, '$.knowledge.bindings') AS binding
+                WHERE json_extract(binding.value, '$.change') = 'replaced'
+                ORDER BY tx.rowid
+            """)
+            return [json.loads(row[0]) for row in rows]
+
     def apply_payload_transaction(
         self,
         *,
         idempotency_key: str,
         mutations: Iterable[dict[str, Any]],
+        expected_data_version: int | None = None,
+        knowledge_receipt: dict | None = None,
     ) -> dict[str, Any]:
         """Atomically apply canonical payload mutations on the existing DB inode.
 
@@ -457,7 +475,11 @@ class CanonicalStoreRuntime:
         ]
         if len(set(targets)) != len(targets):
             raise ValueError("one transaction cannot mutate the same target twice")
-        request_sha256 = _sha256_text(_stable_json_value(normalized))
+        request = normalized
+        if knowledge_receipt is not None:
+            knowledge_receipt = json.loads(_stable_json_value(knowledge_receipt))
+            request = [*normalized, knowledge_receipt]
+        request_sha256 = _sha256_text(_stable_json_value(request))
 
         with self._lock:
             try:
@@ -480,6 +502,8 @@ class CanonicalStoreRuntime:
                     replay_result["replayed"] = True
                     return replay_result
 
+                if expected_data_version is not None and self.data_version() != expected_data_version:
+                    raise CanonicalTransactionPreconditionError("canonical contents changed during review")
                 for item in normalized:
                     if "expected_source_ids" in item:
                         actual_ids = sorted(str(row[0]) for row in self._conn.execute(
@@ -574,6 +598,8 @@ class CanonicalStoreRuntime:
                     "mutations": applied,
                     "replayed": False,
                 }
+                if knowledge_receipt is not None:
+                    result["knowledge"] = knowledge_receipt
                 committed_at = _utc_now()
                 self._conn.execute(
                     """

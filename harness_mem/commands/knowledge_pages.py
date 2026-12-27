@@ -1,209 +1,298 @@
-"""Checkpoint native reading without persisting conversation text or evidence."""
+"""Read and check one native revision in memory. Commit only after its final page."""
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
-from datetime import datetime, timezone
 from hashlib import sha256
 import json
-from pathlib import Path
-import re
-import sqlite3
 import uuid
 
-from harness_mem.storage.canonical_store import CanonicalStoreRuntime
-
-PREFIX = "notes-"
-PAGE_CHARS = 56000
-_FIELDS = ("client", "session_id", "source_id", "source_revision", "reference_id", "scope",
-           "project_root", "project_name")
-_PRIVATE = re.compile(
-    r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|rollout-[^\s]*\.jsonl|"
-    r"codex://threads/|(?:sk-|ghp_|xox[baprs]-)[\w-]{18,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+from harness_mem.adapters.source_inspection import normalized_root
+from harness_mem.commands import knowledge_writer
+from harness_mem.commands.knowledge_progress import (
+    PREFIX, check, digest, locator, members, note_path, old_members, paused, progress, scope,
 )
+from harness_mem.commands.knowledge_review import Review
+from harness_mem.commands.note_source import ReviewNeeded
+from harness_mem.commands.session_inventory import collect_session_inventory, resolve_session_scope, session_reference
+
+PAGE_CHARS = 24000
+_CHANGED = "source revision changed, unavailable, or outside project"
+_KEYS = ("client", "session_id", "source_id", "source_revision")
 
 
-def _digest(value):
-    return sha256(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+def _selection(root, sessions, project_root, archived):
+    device = {item.get("scope") == "all" for item in sessions}
+    if len(device) != 1 or (True in device and project_root):
+        raise ValueError("session outside selected project")
+    name, workspace = ("global", None) if True in device else resolve_session_scope(
+        root, sessions=sessions, project_root=project_root)
+    for item in sessions:
+        if (any(not item.get(k) for k in _KEYS)
+                or session_reference(*(item[k] for k in _KEYS))["reference_id"] != item.get("reference_id")
+                or (workspace and normalized_root(item.get("project_root", "")) != normalized_root(workspace))):
+            raise ValueError(_CHANGED)
+    inventory = collect_session_inventory(
+        root, project_root=workspace, project_name=name, clients=sorted({s["client"] for s in sessions}),
+        selected_sessions=sessions, archived_only=archived)
+    verified = []
+    for item in sessions:
+        matches = [row for row in inventory.rows if row["origin"] == "native"
+                   and item["reference_id"] in (row["reference_id"], row.get("metadata_reference_id"))]
+        if len(matches) != 1 or matches[0]["ownership"] not in ("source", "project"):
+            raise ValueError(_CHANGED)
+        row, = matches
+        native = inventory.native.get(row["reference_id"])
+        if not native or native.readability not in ("readable", "empty_source", "empty_draft"):
+            raise ValueError(f"{_CHANGED} ({row['readability']})")
+        # A time stamp identifies a selection, never a completed conversation.
+        key = digest([native.client, native.session_id, row["project_root"], native.source_uri,
+                      native.native_digest, native.native_input_digest])
+        verified.append((item["reference_id"], row, native, key))
+    return name, normalized_root(workspace) if workspace else "", verified
 
 
-def _notes(values, project, sid):
-    if not isinstance(values, list):
-        raise ValueError("notes must be a list")
-    entries = {}
-    for note in values:
-        if not isinstance(note, dict) or set(note) - {"title", "text", "project"}:
-            raise ValueError("use only project, title and text; omit quotes and source references")
-        fields = (note.get("project", project), note.get("title"), note.get("text"))
-        if not all(isinstance(x, str) and x.strip() for x in fields):
-            raise ValueError("project, title and text must be nonempty strings")
-        owner, title, text = (x.strip() for x in fields)
-        if any(_PRIVATE.search(x) or (len(sid) >= 8 and sid in x) for x in fields):
-            raise ValueError("remove session identifiers, source paths and credentials")
-        key = str(uuid.uuid5(uuid.NAMESPACE_URL, json.dumps(
-            [owner, title, text], ensure_ascii=False, separators=(",", ":"))))
-        entries[key] = dict(id=key, project_name=owner, module_path=[title], title=title, statement=text)
-    return entries
+def _register(root, db, batch, selection, archived):
+    name, workspace, verified = selection
+    db.execute("INSERT INTO runs(id,root,project,archived) VALUES(?,?,?,?)", (batch, workspace, name, archived))
+    for ref, row, native, job in verified:
+        owner = row["project_name"]
+        if location := row["project_root"]:
+            db.execute("INSERT OR IGNORE INTO namespaces VALUES(?,?)", (location, owner))
+            if not db.execute("SELECT 1 FROM namespaces WHERE root=? AND project=?", (location, owner)).fetchone():
+                raise ValueError("workspace already has a different knowledge owner")
+        selector = {k: row[k] for k in (*_KEYS, "scope", "project_root", "project_name",
+                                        "reference_id", "metadata_reference_id") if k in row}
+        db.execute("INSERT OR IGNORE INTO work(job,project,pending) VALUES(?,?,?)",
+                   (job, owner, json.dumps(selector)))
+        current = db.execute("SELECT pending FROM work WHERE job=?", (job,)).fetchone()[0]
+        if current and row.get("job_id") and row["processing"] == "completed":
+            from harness_mem.commands.knowledge_legacy import completed
+            if completed(root, row["job_id"], native):
+                proof = dict(job=job, state="completed", legacy_job=row["job_id"], note=None, bindings=[])
+                db.execute("UPDATE work SET pending=NULL,hints='[]',state='completed',receipt=? WHERE job=?",
+                           (json.dumps(proof), job))
+                current = None
+        if current and json.loads(current).get("scope") == selector.get("scope") and not paused(db, job):
+            db.execute("UPDATE work SET pending=? WHERE job=?", (json.dumps(selector), job))
+        db.execute("INSERT OR IGNORE INTO selections VALUES(?,?,?,?)", (batch, ref, job, native.client))
+        for alias in {ref, row["metadata_reference_id"], row["reference_id"], locator(row)}:
+            db.execute("INSERT OR REPLACE INTO aliases VALUES(?,?)", (alias, job))
 
 
-def _commit(root, entries):
-    if not entries:
-        return
-    # Content-addressed inserts. If a crash occurs before the offset is advanced,
-    # re-reading the same page can never create another copy of a saved entry.
-    with closing(CanonicalStoreRuntime(root)) as store:
-        changes = []
-        stamp = datetime.now(timezone.utc).isoformat()
-        for key, entry in entries.items():
-            if store.get_payload("knowledge_entries", key) is None:
-                payload = dict(entry, created_at=stamp, updated_at=stamp, verified_at=stamp)
-                changes.append(dict(operation="upsert", collection="knowledge_entries",
-                                    entity_id=key, payload=payload, expected_sha256=None))
-        if changes:
-            store.apply_payload_transaction(idempotency_key=str(uuid.uuid4()), mutations=changes)
-        for key, entry in entries.items():
-            actual = store.get_payload("knowledge_entries", key)
-            if not actual or not all(actual.get(k) == v for k, v in entry.items()):
-                raise RuntimeError("knowledge readback failed")
+def _read(root, row, archived):
+    selector = json.loads(row["pending"])
+    _, _, verified = _selection(root, [selector], None, archived)
+    _, current, native, job = verified[0]
+    if (job != row["job"] or current["metadata_reference_id"] != selector["metadata_reference_id"]
+            or current["project_name"] != row["project"]):
+        raise ValueError(_CHANGED)
+    if current.get("job_id") and current["processing"] == "completed":
+        from harness_mem.commands.knowledge_legacy import completed
+        if completed(root, current["job_id"], native):
+            raise ValueError("stale page，旧批次已完成，请重新选择核对。")
+    return Review(native, row["project"], current["project_root"])
 
 
-@contextmanager
-def _progress(root):
-    root.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(root / "distill-progress.sqlite", timeout=30)) as db:
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA secure_delete=ON")
-        db.executescript("""
-            CREATE TABLE IF NOT EXISTS batches (id TEXT PRIMARY KEY, paused INTEGER DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS members (batch TEXT, ref TEXT, PRIMARY KEY(batch,ref));
-            CREATE TABLE IF NOT EXISTS jobs (
-              ref TEXT PRIMARY KEY, pending TEXT, pos INTEGER DEFAULT 0, state TEXT DEFAULT 'pending',
-              last_page TEXT, last_request TEXT, saved INTEGER DEFAULT 0);
-        """)
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            yield db
+def _blocked(root, review):
+    from harness_mem.commands.knowledge_legacy import blocked_by_legacy
+    return blocked_by_legacy(root, review.native, review.job.project_name, review.job.project_root)
 
 
-def _rows(db, batch):
-    return db.execute("""SELECT j.* FROM members m JOIN jobs j ON j.ref=m.ref
-                        WHERE m.batch=? ORDER BY m.rowid""", (batch,)).fetchall()
+def _display(root, batch, row, review, *, enrich=True):
+    native = review.native
+    body = native.text
+    if native.client == "cursor" and native.captured_bytes:
+        body = native.captured_bytes.decode("utf-8")
+    pos = row["pos"]
+    text = body[pos:pos + PAGE_CHARS]
+    total = max(1, (len(body) + PAGE_CHARS - 1) // PAGE_CHARS)
+    stamp = digest([batch, json.loads(row["pending"])["metadata_reference_id"], text])
+    token = f"{batch}:{row['job']}:{pos}:{stamp}"
+    packet = dict(success=True, batch_id=batch, page=token, project=row["project"], session=native.session_id,
+                  content=text, text=text, offset=pos, total_chars=len(body), last=pos + len(text) >= len(body),
+                  number=pos // PAGE_CHARS + 1, total=total, reading_notes=json.loads(row["hints"]))
+    if enrich and (not pos or packet["last"]):
+        try:
+            packet["related"] = knowledge_writer.related(root, row["project"], native.text, automatic=True)["matches"]
+        except ValueError as exc:
+            if "explicit migration" not in str(exc):
+                raise
+            packet.update(related=[], warning="legacy_migration_required")
+    return packet
 
 
-def status(root, batch):
-    file = root / "distill-progress.sqlite"
-    if not file.is_file():
-        raise ValueError("unknown knowledge batch")
-    with closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        rows = _rows(db, batch)
-        if not rows:
-            raise ValueError("unknown knowledge batch")
-        return dict(success=True, batch_id=batch, sessions=[
-            dict(reference_id=r["ref"], status=r["state"], saved=r["saved"]) for r in rows])
-
-
-def annotate(root, result):
-    file = root / "distill-progress.sqlite"
-    if not result.get("success") or not file.is_file():
-        return result
-    with closing(sqlite3.connect(file.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-        done = dict(db.execute("SELECT ref,state FROM jobs WHERE pending IS NULL"))
-        for row in result.get("sessions", []):
-            if row.get("reference_id") in done:
-                row["processing"] = done[row["reference_id"]]
-        if "counts" in result and "processing" in result["counts"]:
-            from collections import Counter
-            result["counts"]["processing"] = dict(Counter(
-                r["processing"] for r in result["sessions"] if r["ownership"] in {"source", "project"}))
-        active = db.execute("""SELECT DISTINCT m.batch FROM members m JOIN jobs j
-                               ON j.ref=m.ref WHERE j.pending IS NOT NULL""")
-        result["unfinished_knowledge_batches"] = [r[0] for r in active]
+def handoff(root, job, *, outcome, pending, conflicts, session_notes, saved):
+    """Keep explicitly requested session remarks and pending work outside knowledge."""
+    result = dict(organization_status="partial" if pending or conflicts else "completed",
+                  unfinished_work=pending, conflicts=conflicts, note=None)
+    if outcome or pending or conflicts or session_notes:
+        path = note_path(root, job)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = ["# 会话备注", *session_notes, "## 最终结果"]
+        if outcome:
+            lines.append(outcome)
+        if not saved:
+            lines.append("本次未新增或替换长期记忆。")
+        lines.extend(["## 待办", *pending, "## 待核对", *conflicts])
+        body = ("\n".join(lines) + "\n").encode()
+        tmp = path.with_suffix("." + uuid.uuid4().hex + ".tmp")
+        try:
+            tmp.write_bytes(body)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        if path.read_bytes() != body:
+            raise OSError("handoff readback failed")
+        result["note"] = {"path": str(path)}
     return result
 
 
-def _read(agent, row):
-    selected = json.loads(row["pending"])
-    root = None if selected.get("scope") == "all" else selected.get("project_root")
-    page = agent.source(selected, project_root=root, offset=row["pos"], page_chars=PAGE_CHARS)
-    if not page.get("success") or not page.get("revision_verified"):
-        raise ValueError(page.get("error") or "native session changed or unavailable")
-    return page
+def _finish(root, db, row, token, request, review, notes, *, outcome, pending, conflicts, session_notes, decisions):
+    if decisions is not None:
+        raise ReviewNeeded("decisions 仅用于接续旧版提名。")
+    if not all(isinstance(items, list) for items in (notes, pending, conflicts, session_notes)):
+        raise ValueError("provide lists of notes, pending, conflicts and session_notes")
+    if not (notes or outcome or session_notes or pending or conflicts):
+        raise ReviewNeeded("本次不保存知识，请用 outcome 简述原因。")
+    sid = review.native.session_id
+    if outcome is not None:
+        outcome = knowledge_writer._clean(outcome, "outcome", sid)
+    for group in (pending, conflicts, session_notes):
+        for value in group:
+            knowledge_writer._clean(value, "handoff", sid)
+    result = knowledge_writer.submit(root, row["project"], notes, transaction_id=row["job"],
+                                     request_digest=request, session_id=sid, validate=review.validate)
+    if not result.get("success"):
+        return result
+    extra = handoff(root, row["job"], outcome=outcome, pending=pending, conflicts=conflicts,
+                    session_notes=session_notes, saved=result["saved"])
+    state = "completed" if notes else "skipped"
+    proof = dict(job=row["job"], state=state, bindings=result.pop("bindings"),
+                 pending=len(pending), conflicts=len(conflicts),
+                 note=sha256(note_path(root, row["job"]).read_bytes()).hexdigest() if extra["note"] else None)
+    db.execute("""UPDATE work SET pending=NULL, hints='[]', state=?, token=?, request=?, receipt=?, saved=?
+                  WHERE job=?""", (state, digest(token), request, json.dumps(proof), result["saved"], row["job"]))
+    return dict(result, **extra, status=state, batch_id=token.split(":")[0], replay=result["idempotent_replay"])
 
 
-def _display(batch, row, page):
-    return dict(success=True, batch_id=batch, page=f"{batch}:{row['ref']}:{row['pos']}:{page['content_sha256']}",
-                project=page["verified_session"]["project_name"], content=page["content"],
-                offset=row["pos"], total_chars=page["total_chars"], last=page["next_offset"] is None)
+def _summary(root, batch, rows):
+    pending, conflicts = [], []
+    for row in rows:
+        proof = json.loads(row["receipt"])
+        if proof["note"]:
+            lines = note_path(root, row["job"]).read_text(encoding="utf8").splitlines()
+            boundary = len(lines) - 1 - proof["conflicts"]
+            start = boundary - 1 - proof["pending"]
+            pending.extend(lines[start + 1:boundary])
+            conflicts.extend(lines[boundary + 1:])
+    return dict(success=True, batch_id=batch, status="completed", sessions=len(rows),
+                progress={"completed": len(rows)}, saved=sum(r["saved"] for r in rows),
+                organization_status="partial" if pending or conflicts else "completed",
+                unfinished_work=pending, conflicts=conflicts, knowledge_changes=[], readback_verified=True)
 
 
-def open_batch(agent, sessions, batch, project_root, archived_only, pause, resume):
+def _upgrade(root, db, batch, project_root):
+    """Pre-fix checkpoints lack proof of completion and cannot certify any writes."""
+    old = old_members(db, batch, project_root)
+    if any(not x["pending"] for x in old):
+        raise ValueError("unverified old batch, reselect native sessions")
+    selection = _selection(root, [json.loads(x["pending"]) for x in old], project_root, False)
+    _register(root, db, batch, selection, False)
+    db.execute("UPDATE runs SET paused=? WHERE id=?", (old[0]["paused"], batch))
+
+
+def open_batch(agent, sessions, batch, project_root, archived_only, pause, resume, retry):
     if bool(sessions) == bool(batch) or (pause and resume):
         raise ValueError("provide a session selection or one existing batch and one action")
-    with _progress(agent.data_dir) as db:
+    root = agent.data_dir
+    with progress(root) as db:
         if sessions:
-            if any(r.get("origin") != "native" or not r.get("source_revision", "").startswith("metadata:")
-                   or r.get("ownership") not in {"source", "project"}
-                   or (archived_only and r.get("archive_state") != "archived") for r in sessions):
-                raise ValueError("select eligible native sessions from the inventory")
-            if project_root and any(r.get("scope") == "all" or
-                                    Path(r["project_root"]).resolve() != Path(project_root).resolve()
-                                    for r in sessions):
-                raise ValueError("session outside selected project")
-            batch = PREFIX + _digest([r["reference_id"] for r in sessions])
-            db.execute("INSERT OR IGNORE INTO batches(id) VALUES(?)", (batch,))
-            for r in sessions:
-                pending = json.dumps({k: r[k] for k in _FIELDS if k in r})
-                db.execute("INSERT OR IGNORE INTO jobs(ref,pending) VALUES(?,?)", (r["reference_id"], pending))
-                db.execute("INSERT OR IGNORE INTO members VALUES(?,?)", (batch, r["reference_id"]))
+            batch = PREFIX + uuid.uuid4().hex
+            _register(root, db, batch, _selection(root, sessions, project_root, archived_only), archived_only)
+        elif not db.execute("SELECT 1 FROM runs WHERE id=?", (batch,)).fetchone():
+            _upgrade(root, db, batch, project_root)
+        run = scope(db, batch, project_root)
         if pause or resume:
-            db.execute("UPDATE batches SET paused=? WHERE id=?", (int(pause), batch))
-        state = db.execute("SELECT paused FROM batches WHERE id=?", (batch,)).fetchone()
-        if not state:
-            raise ValueError("unknown knowledge batch")
-        if state[0]:
+            db.execute("UPDATE runs SET paused=? WHERE id=?", (int(pause), batch))
+        if pause or (run["paused"] and not resume):
             return dict(success=True, batch_id=batch, paused=True)
-        rows = _rows(db, batch)
-        row = next((r for r in rows if r["pending"]), None)
-        if row is None:
-            return dict(success=True, batch_id=batch, status="completed", sessions=len(rows),
-                        saved=sum(r["saved"] for r in rows))
-    return _display(batch, row, _read(agent, row))
+        rows = members(db, batch)
+        if run["stopped"] and (not retry or run["stopped"] != "needs_verification"):
+            return dict(success=False, batch_id=batch, error="batch_stopped", reason=run["stopped"])
+        if any(check(root, r) == "needs_verification" for r in rows):
+            db.execute("UPDATE runs SET stopped='needs_verification' WHERE id=?", (batch,))
+            return dict(success=False, batch_id=batch, error="batch_stopped", reason="needs_verification")
+        if run["stopped"]:
+            db.execute("UPDATE runs SET stopped=NULL WHERE id=?", (batch,))
+        for row in rows:
+            if not row["pending"]:
+                continue
+            if paused(db, row["job"]):
+                return dict(success=False, batch_id=batch, error="batch_paused")
+            review = _read(root, row, run["archived"])
+            if _blocked(root, review):
+                return dict(success=False, batch_id=batch, error="batch_paused")
+            page = _display(root, batch, row, review)
+            if review.native.readability == "readable":
+                return page
+            kwargs = dict(outcome=review.native.readability, pending=[], conflicts=[], session_notes=[], decisions=None)
+            result = _finish(root, db, row, page["page"], digest(kwargs), review, [], **kwargs)
+            if not result["success"]:
+                return result
+        return _summary(root, batch, members(db, batch))
 
 
-def action(agent, token, *, notes=None, query=None, where="conversation", offset=0):
-    batch, ref, pos, digest = token.split(":")
-    with _progress(agent.data_dir) as db:
-        row = db.execute("""SELECT j.* FROM jobs j JOIN members m ON m.ref=j.ref
-                            JOIN batches b ON b.id=m.batch WHERE m.batch=? AND j.ref=? AND NOT b.paused""",
-                         (batch, ref)).fetchone()
+def action(agent, token, *, advance=False, note=None, query=None, where="conversation", offset=0, **submission):
+    batch, job, pos, _ = token.split(":")
+    root = agent.data_dir
+    with progress(root) as db:
+        run = scope(db, batch)
+        rows = members(db, batch)
+        row = next((r for r in rows if r["job"] == job), None)
         if not row:
-            raise ValueError("unknown or paused page")
-        if query is None and row["last_page"] == token and row["last_request"] == _digest(notes):
-            return dict(success=True, batch_id=batch, replay=True, saved=row["saved"])
-        if not row["pending"] or row["pos"] != int(pos):
-            raise ValueError("stale page")
-        page = _read(agent, row)
-        if page["content_sha256"] != digest:
-            raise ValueError("native session changed; inspect again")
+            raise ValueError("此页不属于当前批次")
+        if paused(db, job):
+            raise ValueError("batch paused")
+        if run["stopped"]:
+            raise ValueError("batch stopped")
+        request = digest(submission)
+        if not row["pending"]:
+            if row["token"] != digest(token) or check(root, row) == "needs_verification":
+                raise ValueError("stale page")
+            if query is not None and where == "knowledge":
+                return dict(success=True, **knowledge_writer.related(root, row["project"], query, offset=offset))
+            if advance or query is not None or row["request"] != request:
+                raise ValueError("stale page，新的内容与上次提交不同")
+            receipt = json.loads(row["receipt"])
+            summary = _summary(root, batch, [row])
+            proof = receipt["bindings"]
+            result = knowledge_writer.replay(root, proof)
+            if not result["success"]:
+                return result
+            return dict(result, batch_id=batch, status=row["state"], replay=True,
+                        note={"path": str(note_path(root, job))} if receipt["note"] else None,
+                        unfinished_work=summary["unfinished_work"], conflicts=summary["conflicts"],
+                        organization_status=summary["organization_status"])
+        if int(pos) != row["pos"] or next(r for r in rows if r["pending"])["job"] != job:
+            raise ValueError("stale page，进度已变化")
+        review = _read(root, row, run["archived"])
+        if _blocked(root, review):
+            raise ValueError("batch paused")
+        page = _display(root, batch, row, review, enrich=False)
+        if page["page"] != token:
+            raise ValueError(_CHANGED)
         if query is not None:
-            if not query.strip() or offset < 0:
-                raise ValueError("provide a nonempty query and a nonnegative offset")
             if where == "knowledge":
-                from harness_mem.search import search
-                return search(query, mode="knowledge", data_dir=agent.data_dir)
-            if where != "conversation":
-                raise ValueError("choose conversation or knowledge")
-            body = page["content"]
-            at = body.find(query, offset)
-            return dict(success=True, passage=body[max(0, at-300):at+len(query)+300] if at >= 0 else "",
-                        more=at+len(query) if at >= 0 else None)
-        source = page["verified_session"]
-        entries = _notes(notes, source["project_name"], source["session_id"])
-        _commit(agent.data_dir, entries)
-        last = page["next_offset"] is None
-        count = row["saved"] + len(entries)
-        state = ("completed" if count else "skipped") if last else "pending"
-        db.execute("""UPDATE jobs SET pending=?, pos=?, state=?, last_page=?, last_request=?, saved=?
-                      WHERE ref=?""", (None if last else row["pending"], page["end"], state, token,
-                                      _digest(notes), count, ref))
-        return dict(success=True, batch_id=batch, saved=len(entries), status=state)
+                return dict(success=True, **knowledge_writer.related(root, row["project"], query, offset=offset))
+            return review.find(query, where=where, offset=offset)
+        if advance:
+            if page["last"]:
+                raise ValueError("已到最后一页，请直接保存。")
+            hints = page["reading_notes"]
+            if note is not None:
+                hints.append(knowledge_writer._clean(note, "note", review.native.session_id))
+            db.execute("UPDATE work SET pos=?, hints=? WHERE job=?",
+                       (row["pos"] + len(page["text"]), json.dumps(hints), job))
+            return _display(root, batch, next(r for r in members(db, batch) if r["job"] == job), review)
+        if not page["last"]:
+            raise ValueError("请先读完剩余页，再保存整场会话。")
+        return _finish(root, db, row, token, request, review, **submission)

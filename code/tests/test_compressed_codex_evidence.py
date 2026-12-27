@@ -12,15 +12,27 @@ import time
 import pytest
 import zstandard as zstd
 
-from harness_mem.distill import LegacyDistill as Distill
+from harness_mem.adapters.parser import parse_codex_archive_jsonl_session
+from harness_mem.distill import Distill
 from harness_mem.native_source_cleanup import apply_native_source_cleanup, plan_native_source_cleanup
 from harness_mem.search import search
-from harness_mem.storage.transcript_store import TranscriptStore
+from harness_mem.storage.canonical_store import CanonicalStoreRuntime
 from test_native_source_cleanup import _source
 
 
 REPORT = "Use a separate receipt for each batch."
 PERIOD = "2026-01-02T12:34:56Z"
+
+
+def _pure_entries(directory):
+    """Inspect disk without creating a backend or an empty evidence ledger."""
+    assert not (directory / "transcript_ledger.sqlite").exists()
+    with closing(CanonicalStoreRuntime(directory, read_only=True)) as db:
+        assert db.count("knowledge_sources") == db.count("observations") == 0
+        entries = db.list_payloads("knowledge_entries")
+        for entry in entries:
+            assert not {"source", "source_report", "quote", "session_id", "source_revision"} & entry.keys()
+        return entries
 
 
 @pytest.fixture
@@ -86,15 +98,16 @@ def test_compressed_evidence_is_local_and_bound_to_the_file(archive, tmp_path, d
     row, = inventory["sessions"]
     packet = agent.open(sessions=[row], archived_only=True)
     assert packet["success"], packet
-    job = packet["page"].rsplit(":", 2)[1]
-    with closing(TranscriptStore(agent.data_dir, read_only=True)) as ledger:
-        source = ledger.get_source(ledger.get_distill_job(job).source_id)
-        assert source.metadata["native_timestamp"] == PERIOD
-        assert source.metadata["native_input_sha256"] == source.metadata["authored_source_report_native_sha256"] == digest
-        assert source.metadata["codex_session_origin"]["kind"] == ("delegated" if delegated else "primary")
+    metadata, _ = parse_codex_archive_jsonl_session(path)
+    assert metadata["start_timestamp"] == PERIOD
+    assert row["codex_session_origin"] == metadata["codex_session_origin"]
+    assert row["codex_session_origin"]["kind"] == ("delegated" if delegated else "primary")
+    assert not (agent.data_dir / "transcript_ledger.sqlite").exists()
     assert REPORT in packet["text"] and "result" not in packet["text"]
     match, = agent.find(packet, "Local result", where="tools")["matches"]
     assert match["call"] == "Check receipts"
+    call_line, = [i for i, line in enumerate(raw.splitlines(), 1) if b"Check receipts" in line]
+    assert match["choice"] == sha256(f"{digest}:{call_line}:1".encode()).hexdigest()[:16]
     assert not agent.find(packet, "Parent operation", where="tools")["matches"]
     saved = agent.save(packet, [{
         "title": "Separate batch receipts", "text": REPORT, "topic": "Maintenance",
@@ -102,25 +115,25 @@ def test_compressed_evidence_is_local_and_bound_to_the_file(archive, tmp_path, d
     }])
     assert saved["success"] and saved["readback_verified"], saved
     batch = packet["batch_id"]
-    preview = agent.cleanup(batch)
-    assert preview["counts"] == {"ready": 1}, preview
-    assert preview["sessions"][0]["native"]["native_sha256"] == digest
+    denied = {"success": False, "error": "no_source_deletion_for_knowledge_batches"}
+    assert agent.cleanup(batch) == denied
+    assert agent.cleanup(batch, apply=True) == denied
+    assert sha256(path.read_bytes()).hexdigest() == digest
     if delegated:
-        # Even recompression of identical JSONL cannot reuse a deletion permit.
+        # Even recompressing identical JSONL cannot confer a deletion permit.
         stat = path.stat()
         changed = zstd.ZstdCompressor(write_checksum=True).compress(raw)
         assert sha256(changed).hexdigest() != digest
         path.write_bytes(changed)
         os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-        result = agent.cleanup(batch, apply=True)
-        assert result["counts"] == {"retained": 1}, result
+        assert Distill(agent.data_dir).cleanup(batch, apply=True) == denied
         assert path.read_bytes() == changed
-    else:
-        assert agent.cleanup(batch, apply=True)["counts"] == {"deleted": 1}
-        assert not path.exists()
-        assert agent.cleanup(batch, apply=True)["counts"] == {"already_deleted": 1}
+    entry, = _pure_entries(agent.data_dir)
+    assert entry["module_path"] == ["Maintenance"]
     found = search("Separate batch receipts", detail="full", data_dir=agent.data_dir)
-    assert REPORT in found["memories"][0]["statement"]
+    memory, = found["memories"]
+    assert REPORT in memory["statement"] == entry["statement"]
+    assert "source" not in memory and "source_cursor" not in memory
 
 
 @pytest.mark.parametrize("change", ["unarchive", "pin", "different", "duplicate", "child", "parent"])

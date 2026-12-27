@@ -124,13 +124,17 @@ class NoteSource:
 
     @cached_property
     def pairs(self):
-        trace = native_tool_evidence(self.backend, self.job, include_records=True)
+        trace = self.tool_trace
         if trace.get("status") != "available":
             codes = trace.get("reason_codes") or []
             hint = next((value for code in codes if (value := activity_hint(code))), None)
             raise ReviewNeeded(hint or "无法重开原始工具记录。", reasons=codes)
         return [({**call, "native_sha256": trace["native_sha256"]}, result)
                 for call, result in paired_tool_records(trace["records"]).values()]
+
+    @cached_property
+    def tool_trace(self):
+        return native_tool_evidence(self.backend, self.job, include_records=True)
 
     def operation(self, item, statement, ref):
         value = item["result"]

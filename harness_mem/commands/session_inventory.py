@@ -90,6 +90,9 @@ def _project_context_labels(data_dir: Path) -> dict[str, set[str]]:
                 known.setdefault(root, set()).add(name.strip())
         except (OSError, ValueError, TypeError, AttributeError):
             continue
+    from harness_mem.commands.knowledge_progress import namespaces
+    for workspace, name in namespaces(data_dir).items():
+        known[workspace] = {name}
     return known
 
 
@@ -381,6 +384,11 @@ def completion_proven(job: SessionDistillJob, entries: dict[str, dict], *, super
             or job.completed_chunk_count != job.expected_chunk_count):
         return False
     summary = job.promotion_summary
+    if summary.get("knowledge_only"):
+        receipt = job.semantic_review.get("_knowledge_receipt") or {}
+        bindings = receipt.get("bindings")
+        return (isinstance(bindings, list) and bool(bindings or receipt.get("note"))
+                and all(b["id"] in entries or b["id"] in (superseded or set()) for b in bindings))
     if summary.get("pending", 0) or summary.get("missing", 0):
         return False
     points = summary.get("points") or []
@@ -502,6 +510,8 @@ def collect_session_inventory(
     config = load_merged_config(str(project_root) if project_root is not None and project_root.is_dir() else None)
     adapter_factory = adapter_factory or build_inspection_adapter
     project_bindings = _project_context_labels(data_dir) if project_root is None and not lightweight else {}
+    from harness_mem.commands.knowledge_progress import namespaces
+    assigned = namespaces(data_dir) if project_root is None and not lightweight else {}
     owners: dict[str, set[str]] = {}
     result = SessionInventory(project_name, normalized_root(project_root) if project_root is not None else "")
     sources = []
@@ -518,6 +528,8 @@ def collect_session_inventory(
             jobs = [job for job in ledger.list_distill_jobs(project_name=project_name if project_root is not None else None)
                     if (session_id is None or job.session_id == session_id)
                     and (project_root is None or normalized_root(job.project_root) == normalized_root(project_root))]
+    for workspace, name in assigned.items():
+        owners.setdefault(name, set()).add(workspace)
     entries = current_entries(data_dir, project_name if project_root is not None else None)
     proven, _ = completed_job_ids(jobs, entries)
     seen_sources: set[str] = set()

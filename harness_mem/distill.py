@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from harness_mem.agent_runtime import agent_backend
-from harness_mem.commands import knowledge_pages
+from harness_mem.commands import knowledge_pages, knowledge_progress
 from harness_mem.commands.manual_distill import manual_job_guard
 from harness_mem.commands.manual_notes import acknowledge, find_passages, reading_page, save_notes
 from harness_mem.commands.note_source import NoteSource, ReviewNeeded
@@ -130,10 +130,16 @@ class Distill:
         project_name: str | None = None, archived_only: bool = False, batch_id: str | None = None,
     ) -> dict:
         if batch_id and batch_id.startswith(knowledge_pages.PREFIX):
-            return knowledge_pages.status(self.data_dir, batch_id)
-        result = LegacyDistill.sessions(self, project_root=project_root, clients=clients,
-                                        project_name=project_name, archived_only=archived_only, batch_id=batch_id)
-        return result if batch_id else knowledge_pages.annotate(self.data_dir, result)
+            return knowledge_progress.status(self.data_dir, batch_id, project_root, project_name)
+        if batch_id:
+            from harness_mem.commands.knowledge_legacy import Resume
+            return Resume(self.data_dir).sessions(project_root=project_root, clients=clients, project_name=project_name,
+                                                  archived_only=archived_only, batch_id=batch_id)
+        result = tool_inspect_sessions(
+            project_root=project_root, project_name=project_name, clients=clients,
+            archived_only=archived_only, _data_dir=self.data_dir,
+        )
+        return knowledge_progress.annotate(self.data_dir, result)
 
     def open(
         self, *, sessions: list[dict] | None = None, batch_id: str | None = None,
@@ -141,24 +147,42 @@ class Distill:
         pause: bool = False, continue_batch: bool = False, retry_failures: bool = False,
     ) -> dict:
         if batch_id and not batch_id.startswith(knowledge_pages.PREFIX):
-            raise ValueError("legacy batch: inspect its status, then select native sessions for new work")
+            from harness_mem.commands.knowledge_legacy import Resume
+            return Resume(self.data_dir).open(sessions=sessions, batch_id=batch_id, project_root=project_root,
+                                              archived_only=archived_only, pause=pause, continue_batch=continue_batch,
+                                              retry_failures=retry_failures)
         return knowledge_pages.open_batch(self, sessions, batch_id, project_root, archived_only,
-                                          pause, continue_batch)
+                                          pause, continue_batch, retry_failures)
 
-    def save(self, page: str | dict, notes: list[dict]) -> dict:
-        """Commit final notes for this page, including an empty list to skip."""
-        return knowledge_pages.action(self, page["page"] if isinstance(page, dict) else page, notes=notes)
-
-    def advance(self, page: str | dict) -> dict:
-        """Skip an intermediate page only when it has no lasting knowledge."""
+    def _act(self, method, page, **args):
         token = page["page"] if isinstance(page, dict) else page
-        self.save(token, [])
-        return self.open(batch_id=token.split(":")[0])
+        if token.count(":") == 3 and not token.startswith(knowledge_pages.PREFIX):
+            raise ValueError("此页不属于当前批次")
+        if not token.startswith(knowledge_pages.PREFIX):
+            from harness_mem.commands.knowledge_legacy import Resume
+            return getattr(Resume(self.data_dir), method)(page, **args)
+        try:
+            return knowledge_pages.action(self, token, advance=method == "advance", **args)
+        except ReviewNeeded as exc:
+            return {"success": False, "error": "needs_review", "issues": [exc.issue]}
+
+    def save(
+        self, page: str | dict, notes: list[dict], *, outcome: str | None = None,
+        pending: list[str] | None = None, conflicts: list[str] | None = None,
+        session_notes: list[str] | None = None, decisions: list[dict] | None = None,
+    ) -> dict:
+        """Submit the entire session once. Temporary quotes are checked in memory."""
+        return self._act("save", page, notes=notes, outcome=outcome, decisions=decisions,
+                         pending=[] if pending is None else pending, conflicts=[] if conflicts is None else conflicts,
+                         session_notes=[] if session_notes is None else session_notes)
+
+    def advance(self, page: str | dict, *, note: str | None = None) -> dict:
+        """Checkpoint an intermediate page without writing knowledge."""
+        return self._act("advance", page, note=note)
 
     def find(self, page: str | dict, query: str, *, where: str = "conversation", offset: int = 0) -> dict:
-        """Look up a passage on this page or search existing knowledge on demand."""
-        return knowledge_pages.action(self, page["page"] if isinstance(page, dict) else page,
-                                      query=query, where=where, offset=offset)
+        """Look up a passage, a tool interaction or this project's existing knowledge."""
+        return self._act("find", page, query=query, where=where, offset=offset)
 
     def cleanup(self, batch_id: str, *, apply: bool = False) -> dict:
         """Knowledge-only batches do not authorize deletion of native files."""

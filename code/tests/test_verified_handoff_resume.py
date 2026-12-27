@@ -1,15 +1,15 @@
-from copy import deepcopy
+from pathlib import Path
+import json
 
 import pytest
 
-from harness_mem.commands.session_inventory import completion_proven
-from harness_mem.distill import LegacyDistill as Distill
-from harness_mem.storage.manual_batch_store import ManualBatchStore
+from harness_mem.commands.knowledge_progress import progress
+from harness_mem.distill import Distill
 from test_manual_session_flow import manual_fixture as manual_fixture
 
 
 def _job(packet):
-    return packet["page"].rsplit(":", 2)[1]
+    return packet["page"].split(":")[1]
 
 
 @pytest.mark.parametrize("scope", ["project", "all"])
@@ -33,12 +33,20 @@ def test_saved_handoff_advances_to_next_session_after_restart(manual_fixture, sc
     assert result["progress"]["completed"] == 2 and result["status"] == "completed"
     assert result["organization_status"] == "partial" and result["unfinished_work"] == [task]
     assert not result["knowledge_changes"]
-    job = backend.transcript_store.get_distill_job(_job(first))
-    assert completion_proven(job, {})
-    for change in ({"verified": False}, {"source_revision": "wrong"}, {"handoff_ids": []}):
-        damaged = deepcopy(job)
-        damaged.promotion_summary["readback"].update(change)
-        assert not completion_proven(damaged, {})
+    path = Path(saved["note"]["path"])
+    original = path.read_bytes()
+    assert task.encode() in original
+    with progress(backend.data_dir) as db:
+        row = db.execute("SELECT receipt FROM work WHERE job=?", (_job(first),)).fetchone()
+        proof = json.loads(row[0])
+        assert proof["job"] == _job(first) and proof["note"] and task not in row[0]
+    for change in ({"state": "pending"}, {"job": "wrong"}, {"note": None}):
+        with progress(backend.data_dir) as db:
+            db.execute("UPDATE work SET receipt=? WHERE job=?", (json.dumps(proof | change), _job(first)))
+        assert agent.sessions(batch_id=batch)["sessions"][0]["status"] == "needs_verification"
+    with progress(backend.data_dir) as db:
+        db.execute("UPDATE work SET receipt=? WHERE job=?", (row[0], _job(first)))
+    assert agent.open(batch_id=batch)["status"] == "completed"
 
 
 @pytest.mark.parametrize("damage", ["none", "missing_task", "other_stop"])
@@ -51,26 +59,26 @@ def test_retry_only_reopens_proven_no_write_handoff(manual_fixture, damage):
     task = "Verify the result."
     assert agent.save(first, [], outcome="Pending verification.", pending=[task])["success"]
     batch = first["batch_id"]
-    store = ManualBatchStore(backend.data_dir)
-    name, _ = store.read_scope(batch)
-    ref, = store.load(batch, name, "")["bindings"]
-    stop = "job_scope_or_revision_changed" if damage == "other_stop" else "completed_job_needs_verification"
-    old = store.record_failure(batch, name, "", ref, stop, stop_batch=True)
+    path = backend.data_dir / "distill-notes" / (_job(first) + ".md")
+    before = path.read_bytes()
+    other = agent.open(sessions=rows)["batch_id"]
+    with progress(backend.data_dir) as db:
+        stop = "job_scope_or_revision_changed" if damage == "other_stop" else "needs_verification"
+        db.execute("UPDATE runs SET stopped=? WHERE id=?", (stop, batch))
+        db.execute("UPDATE runs SET stopped='manual_batch_stopped' WHERE id=?", (other,))
+        original = list(map(tuple, db.execute("SELECT * FROM selections")))
     assert agent.open(batch_id=batch)["error"] == "batch_stopped"
     if damage == "missing_task":
-        job = backend.transcript_store.get_distill_job(_job(first))
-        identity, = job.promotion_summary["readback"]["handoff_ids"]
-        assert backend.structured_store.delete_record_payload("task_handoffs", identity)
-    if damage == "none":
-        other = store.create(name, "", old["sessions"], scope="all")
-        store.bind_job(other["batch_id"], name, "", ref, _job(first),
-                       source_reference=old["validated"][ref])
-        echo = store.record_failure(other["batch_id"], name, "", ref, "manual_batch_stopped", stop_batch=True)
+        path.unlink()
     result = agent.open(batch_id=batch, retry_failures=True)
     if damage == "none":
         assert result["success"] and result["unfinished_work"] == [task], result
-        assert store.load(batch, name, "")["bindings"] == old["bindings"]
-        assert store.load(other["batch_id"], name, "") == echo
     else:
         assert result["error"] == "batch_stopped"
-        assert store.load(batch, name, "") == old
+        if damage == "missing_task":
+            assert not path.exists()
+            path.write_bytes(before)
+            assert agent.open(batch_id=batch, retry_failures=True)["unfinished_work"] == [task]
+    assert agent.open(batch_id=other, retry_failures=True)["error"] == "batch_stopped"
+    with progress(backend.data_dir, readonly=True) as db:
+        assert list(map(tuple, db.execute("SELECT * FROM selections"))) == original

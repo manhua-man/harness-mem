@@ -9,9 +9,9 @@ import time
 import pytest
 
 from harness_mem.adapters.source_inspection import normalized_root
-from harness_mem.distill import LegacyDistill as Distill
+from harness_mem.distill import Distill
 from harness_mem.search import search
-from harness_mem.storage.transcript_store import TranscriptStore
+from test_compressed_codex_evidence import _pure_entries
 
 
 @pytest.fixture
@@ -79,7 +79,8 @@ def test_mixed_batch_scopes_recommendations_replacements_and_search(device, tmp_
     saved = d.save(first, [blue])
     assert saved.get("readback_verified"), saved
     old, = d.find(first, "dashboard", where="knowledge")["matches"]
-    assert old["source"] == {"kind": "user_statement", "speaker": "user"}
+    assert saved["knowledge_changes"][0]["source"] == {"kind": "user_statement", "speaker": "user"}
+    assert old["statement"] == blue["text"] and "source" not in old
 
     second = Distill().open(batch_id=batch)
     other = second["project"]
@@ -105,12 +106,15 @@ def test_mixed_batch_scopes_recommendations_replacements_and_search(device, tmp_
     assert {row["project_name"]: row["statement"] for row in search("dashboard")["memories"]} == {
         "alpha": red["text"], other: green["text"],
     }
-    with closing(TranscriptStore(d.data_dir, read_only=True)) as ledger:
-        for job in ledger.list_distill_jobs():
-            revision = ledger.get_revision(job.source_id, job.source_revision)
-            name, root = (other, right) if job.session_id == "b-right" else ("alpha", left)
-            assert revision.project_name == job.project_name == name
-            assert revision.project_root == job.project_root == normalized_root(root)
+    for row in d.sessions(clients=["codex"])["sessions"]:
+        identity = d.source(row)["verified_session"]
+        name, root = (other, right) if row["session_id"] == "b-right" else ("alpha", left)
+        assert identity["project_name"] == name
+        assert identity["project_root"] == normalized_root(root)
+        assert row["processing"] == "completed"
+    entries = _pure_entries(d.data_dir)
+    assert {e["project_name"]: e["statement"] for e in entries} == {"alpha": red["text"], other: green["text"]}
+    assert len(entries) == 2
     assert d.open(sessions=selected)["status"] == "completed"
     narrowed = d.sessions(project_root=str(right), clients=["codex"])
     assert narrowed["project_name"] == other
@@ -155,8 +159,9 @@ def test_unclassified_sources_do_not_share_a_project(device, tmp_path):
         assert _statements(page["project"]) == [note["text"]]
         page = Distill().open(batch_id=page["batch_id"])
     assert page["status"] == "completed" and not _statements("global")
-    with closing(TranscriptStore(d.data_dir, read_only=True)) as ledger:
-        assert {job.project_root for job in ledger.list_distill_jobs()} == {""}
+    rows = d.sessions(clients=["codex"])["sessions"]
+    assert {d.source(row)["verified_session"]["project_root"] for row in rows} == {""}
+    assert {entry["project_name"] for entry in _pure_entries(d.data_dir)} == owners
 
 
 def test_equal_dialogue_and_host_id_in_two_roots_do_not_reuse_a_job(device, tmp_path):

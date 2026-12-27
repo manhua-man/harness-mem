@@ -6,7 +6,7 @@ from contextlib import closing
 import pytest
 
 from harness_mem.core.schemas.observation import Observation
-from harness_mem.distill import LegacyDistill as Distill
+from harness_mem.distill import Distill
 from harness_mem.search import search
 from harness_mem.storage.canonical_store import CanonicalStoreRuntime
 from harness_mem.storage.local_memory_backend import LocalMemoryBackend
@@ -58,18 +58,12 @@ def test_manual_distill_defers_text_until_requested(missing_index, manual_fixtur
     assert receipt["success"], receipt
     assert Distill(backend.data_dir).open(batch_id=packet["batch_id"])["status"] == "completed"
     assert index.observation_ids_with_trigrams() == set()
-    assert index.count("observations") == 2
-    row, = index.list("observations", "text_pending=1", order_by="id")
-    assert row["session_id"] == "selected" and row["raw_content"] == ""
+    # Opening a native source must not enqueue verbatim text for indexing.
+    assert index.count("observations") == 1
     store = backend.verbatim_store
-    assert "isolated" in asyncio.run(store.get(row["id"])).raw_content
-    assert asyncio.run(store.list(session_id="selected"))[0].id == row["id"]
-    assert row["id"] not in index.observation_ids_with_trigrams()
-    # This reader was open before Distill wrote the row.
-    hit, = asyncio.run(store.search("isolated", mode="fts"))
-    assert hit.id == row["id"]
-    assert index.observation_ids_with_trigrams() == {hit.id}
-    assert index.get("observations", hit.id)["text_pending"] == 0
+    assert not asyncio.run(store.list(session_id="selected"))
+    assert not asyncio.run(store.search("isolated", mode="fts"))
+    assert index.observation_ids_with_trigrams() == set()
 
 
 def test_manual_replacement_invalidates_old_index_and_reopens_on_demand(tmp_path, monkeypatch):

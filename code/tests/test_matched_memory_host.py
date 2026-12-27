@@ -132,7 +132,7 @@ def test_isolated_device_host_lists_and_prepares_without_a_source_directory(expe
     source.write_text("\n".join(json.dumps(row) for row in records) + "\n", encoding="utf-8")
     original = source.read_bytes()
     rewrite(experiment, device_scope=True, project_name="global")
-    from harness_mem.distill import LegacyDistill as Distill
+    from harness_mem.distill import Distill
     workflow = Distill(payload["data_dir"])
     monkeypatch.setenv("CODEX_HOME", payload["native_root"])
     inventory = workflow.sessions(clients=["codex"])
@@ -264,7 +264,7 @@ def test_upstream_rejects_poisoned_persisted_path(native_upstream_experiment):
     assert not list((Path(payload["upstream_distill"]) / "packets").glob("*.md"))
 
 def test_agent_source_read_is_bounded_and_prepare_uses_isolated_data(experiment, monkeypatch):
-    from harness_mem.distill import LegacyDistill as Distill
+    from harness_mem.distill import Distill
     from harness_mem.storage.canonical_store import canonical_store_path
 
     payload, _, source = experiment
@@ -285,5 +285,9 @@ def test_agent_source_read_is_bounded_and_prepare_uses_isolated_data(experiment,
     assert not (data / "transcript_ledger.sqlite").exists()
     packet = workflow.open(sessions=[selected], project_root=payload["project_root"])
     assert packet["success"], packet
-    assert (data / "transcript_ledger.sqlite").is_file()
+    assert packet["content"] == page["content"]
+    assert Distill(data).open(batch_id=packet["batch_id"]) == packet
+    assert (data / "distill-progress.sqlite").is_file()
+    assert not (data / "transcript_ledger.sqlite").exists()
+    assert not canonical_store_path(data).exists()
     assert source.exists()

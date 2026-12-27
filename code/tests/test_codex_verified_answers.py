@@ -1,17 +1,13 @@
-import asyncio
 import json
-from types import SimpleNamespace
 
 import pytest
 import zstandard
 
 from harness_mem.adapters.parser import parse_codex_archive_jsonl_session, render_codex_conversation
 from harness_mem.adapters.source_inspection import classify_records
-from harness_mem.commands.evidence_admission import validate_candidate_evidence
-from harness_mem.core.schemas import EvidenceRef
-from harness_mem.distill import LegacyDistill as Distill
-from harness_mem.storage.local_memory_backend import LocalMemoryBackend
-from test_compressed_codex_evidence import archive as archive
+from harness_mem.distill import Distill
+from harness_mem.search import search
+from test_compressed_codex_evidence import _pure_entries, archive as archive
 
 
 def _records(root):
@@ -57,30 +53,21 @@ def test_codex_answer_source_reopens_as_user_evidence(archive, tmp_path):
     ]
     packet = agent.open(sessions=[row], archived_only=True)
     assert packet["success"] and "Run automated tests first." in packet["text"], packet
-    job = packet["page"].rsplit(":", 2)[1]
-    from harness_mem.mcp.distill_handlers import _load_distill_exchange_windows
-    from harness_mem.agent_runtime import agent_backend
-    with agent_backend(agent.data_dir) as b:
-        bound = b.transcript_store.get_distill_job(job)
-        window, = _load_distill_exchange_windows(b, source_id=bound.source_id,
-                                                 source_revision=bound.source_revision, indexes=[3])
-    assert "User: Run automated tests first." in window["content"]
-    assert "How to verify?" not in window["content"]
-
-    async def check():
-        backend = LocalMemoryBackend(agent.data_dir)
-        await backend.init()
-        try:
-            bound = backend.transcript_store.get_distill_job(job)
-            subject = SimpleNamespace(project_name=bound.project_name, distill_job_id=job,
-                evidence_basis="user_statement", verification_outcome="verified",
-                verification_refs=[EvidenceRef(kind="user_statement", role="user", exchange_index=3,
-                                               content_sha256=window["content_sha256"])])
-            outcome = await validate_candidate_evidence(backend, subject)
-            assert outcome.verification_outcome == "verified", outcome
-        finally:
-            await backend.close()
-    asyncio.run(check())
+    answer = "Run automated tests first."
+    assert agent.find(packet, answer)["matches"] == [{"user": answer}]
+    assert agent.find(packet, "How to verify?")["matches"] == [{"assistant": "How to verify?"}]
+    assert agent.find(packet, "Desktop")["matches"] == [{"user": "Desktop"}]
+    note = {"title": "Release verification", "text": answer}
+    assert agent.save(packet, [dict(note, quote={"assistant": answer})])["error"] == "needs_review"
+    reopened = Distill(agent.data_dir).open(batch_id=packet["batch_id"])
+    saved = agent.save(reopened, [dict(note, quote={"user": answer})])
+    assert saved["readback_verified"]
+    change, = saved["knowledge_changes"]
+    assert change["source"] == {"kind": "user_statement", "speaker": "user"}
+    entry, = _pure_entries(agent.data_dir)
+    memory, = search(note["title"], data_dir=agent.data_dir, detail="full")["memories"]
+    assert memory["statement"] == entry["statement"] == answer
+    assert "source" not in memory
 
 
 @pytest.mark.parametrize("error", ["unknown", "bad_question", "empty", "wrong_turn", "unbound",

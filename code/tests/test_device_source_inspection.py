@@ -280,11 +280,9 @@ def test_nonreadable_classification_is_unchanged(tmp_path, raw, status, reason):
 
 def test_claude_manual_selection_proves_authors_among_host_records(tmp_path, monkeypatch):
     from harness_mem.adapters.source_inspection import classify_records
-    from harness_mem.agent_runtime import agent_backend
-    from harness_mem.commands.evidence_admission import source_report_speaker_excerpt
-    from harness_mem.core.schemas.knowledge import EvidenceRef
-    from harness_mem.distill import LegacyDistill as Distill
-    from harness_mem.mcp.distill_handlers import _load_distill_exchange_windows
+    from harness_mem.distill import Distill
+    from harness_mem.search import read_project, search
+    from test_compressed_codex_evidence import _pure_entries
 
     root = tmp_path / "work"
     root.mkdir()
@@ -314,19 +312,33 @@ def test_claude_manual_selection_proves_authors_among_host_records(tmp_path, mon
     assert row["ownership"] == "project" and agent.source(row)["success"]
     page = agent.open(sessions=[row], project_root=str(root))
     assert page["success"]
-    job_id = page["page"].rsplit(":", 2)[1]
-    with agent_backend(agent.data_dir) as backend:
-        job = backend.transcript_store.get_distill_job(job_id)
-        assert job.source_revision == "sha256:" + digest
-        window, = _load_distill_exchange_windows(
-            backend, source_id=job.source_id, source_revision=job.source_revision, indexes=[1],
-        )
-        for role, expected in (("user", "Keep the previous settings."), ("assistant", "The settings were retained.")):
-            ref = EvidenceRef(kind="source_report", role=role, exchange_index=1, content_sha256=window["content_sha256"])
-            assert source_report_speaker_excerpt(backend, project_name=root.name,
-                job_id=job_id, ref=ref) == expected
-            assert source_report_speaker_excerpt(backend, project_name=root.name,
-                job_id=job_id, ref=ref.model_copy(update={"content_sha256": "0" * 64})) is None
+    verified = agent.source(row, project_root=str(root))["verified_session"]
+    assert verified["source_revision"] == "sha256:" + digest
+    for synthetic in ("Pending input", "Repeated input"):
+        assert not agent.find(page, synthetic)["matches"]
+    user = "Keep the previous settings."
+    assistant = "The settings were retained."
+    for role, wrong, expected in (("user", "assistant", user), ("assistant", "user", assistant)):
+        assert agent.find(page, expected)["matches"] == [{role: expected}]
+        rejected = agent.save(page, [{"title": "Settings", "text": expected, "quote": {wrong: expected}}])
+        assert rejected["error"] == "needs_review"
+    saved = agent.save(page, [
+        {"title": "Settings", "text": user, "quote": {"user": user}},
+        {"title": "Settings report", "text": assistant, "quote": {"assistant": assistant}},
+    ])
+    assert saved["readback_verified"]
+    rule, report = saved["knowledge_changes"]
+    assert rule["source"]["speaker"] == "user"
+    assert report["source"]["speaker"] == "assistant" and report["source"]["scope"] == "account_only"
+    assert len(_pure_entries(agent.data_dir)) == 2
+    project = read_project(root.name, source_details=True, data_dir=agent.data_dir)
+    assert project["total"] == 2 and project["sources"] == []
+    assert {m["statement"] for m in project["memories"]} == {user, report["statement"]}
+    for item in project["memories"]:
+        found = search(item["statement"], detail="full", data_dir=agent.data_dir)["memories"]
+        assert item["statement"] in {m["statement"] for m in found}
+    assert report["statement"].endswith(assistant) and "助手当时记述（未独立核实）" in report["statement"]
+    assert sha256_bytes(source.read_bytes()) == digest
 
 
 @pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError, UnicodeDecodeError])
