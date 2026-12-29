@@ -50,7 +50,7 @@ def test_manual_distill_defers_text_until_requested(missing_index, manual_fixtur
     backend, index = missing_index
     _, root, write = manual_fixture
     write("selected", text="An isolated greeting.")
-    d = Distill(backend.data_dir)
+    d = Distill(backend.data_dir, archived_only=False)
     sessions = d.sessions(project_root=str(root), clients=["cursor"])["sessions"]
     packet = d.open(project_root=str(root), sessions=sessions)
     assert "An isolated greeting." in packet["text"]

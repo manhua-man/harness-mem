@@ -161,12 +161,20 @@ def _metadata_roots(record: Mapping[str, Any]) -> list[str]:
     return list(record.get("project_roots") or ([record["cwd"]] if record.get("cwd") else []))
 
 
+def _inventory_records(adapter, client, issues, archived_only):
+    if not archived_only:
+        return list_native_records(adapter, client, issues)
+    if client not in {"codex", "cursor", "hermes", "opencode"}:
+        return []
+    return adapter.list_session_metadata(archived_only=True, issues=issues)
+
+
 def _archive_state(client: str, record: Mapping[str, Any]) -> str:
     if client == "codex":
         return {"codex-archive": "archived", "codex-current": "not_archived"}.get(
             str(record.get("source_kind")), "unknown",
         )
-    if client == "cursor" and record.get("archive_state") in {"archived", "not_archived"}:
+    if client in {"cursor", "hermes", "opencode"} and record.get("archive_state") in {"archived", "not_archived"}:
         return str(record["archive_state"])
     return "unknown"
 
@@ -227,7 +235,7 @@ def discover_session_projects(
         host_issues: list[dict[str, str]] = []
         try:
             adapter = factory(client)
-            records.extend((client, record) for record in list_native_records(adapter, client, host_issues)
+            records.extend((client, record) for record in _inventory_records(adapter, client, host_issues, archived_only)
                            if not archived_only or _archive_state(client, record) == "archived")
         except (OSError, ValueError, sqlite3.Error):
             issues.append({"client": client, "reason": "source_scan_failed"})
@@ -538,7 +546,7 @@ def collect_session_inventory(
         issues: list[dict[str, str]] = []
         try:
             adapter = adapter_factory(client)
-            records = list_native_records(adapter, client, issues)
+            records = _inventory_records(adapter, client, issues, archived_only)
         except (OSError, ValueError, sqlite3.Error):
             result.issues.append({"client": client, "reason": "source_scan_failed"})
             continue

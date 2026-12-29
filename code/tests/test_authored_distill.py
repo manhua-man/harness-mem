@@ -64,8 +64,8 @@ def test_short_notes_resolve_earlier_messages_and_paired_tool_records(archive, m
     assert pair["call"] == "Check receipts"
     note = {"title": "Separate batch receipts", "text": REPORT,
             "quote": [REPORT, {"result": "Local result"}]}
-    bad = d.save(page, [note, dict(note, quote={"user": REPORT})])
-    assert bad["error"] == "needs_review" and bad["issues"][0]["note"] == 2
+    bad = d.save(page, [dict(note, quote={"user": REPORT})])
+    assert bad["error"] == "needs_review" and bad["issues"][0]["note"] == 1
     assert not d.find(page, "batch", where="knowledge")["matches"]
     bad = d.save(page, [dict(note, quote=[REPORT, {"call": "Parent operation", "result": "Local result"}])])
     assert bad["error"] == "needs_review"
@@ -79,10 +79,7 @@ def test_short_notes_resolve_earlier_messages_and_paired_tool_records(archive, m
 
     monkeypatch.setattr(search_api, "search", record_search)
     result = Distill().save(page["page"], [note])
-    # The shared writer verifies normal retrieval. Finalization should not repeat it.
-    read, = [call for call in reads if REPORT in call.get("query", "")]
-    assert read["scope"] == "project" and read["project_name"] == page["project"]
-    assert read["mode"] == "knowledge" and read["detail"] == "full"
+    assert not reads  # Ordinary retrieval is exercised separately below.
     assert result["success"] and result["readback_verified"], result
     change, = result["knowledge_changes"]
     assert change["statement"].endswith(REPORT) and "助手当时记述（未独立核实）" in change["statement"]
@@ -211,7 +208,7 @@ def test_pages_resume_without_a_lease_or_lost_notes(manual_fixture):
         for index in range(200):
             stream.write("\n" + json.dumps({"role": "user", "message": {
                 "content": [{"type": "text", "text": f"Source {index} " * 80}]}}))
-    d = Distill(backend.data_dir)
+    d = Distill(backend.data_dir, archived_only=False)
     page = d.open(sessions=d.sessions(project_root=str(root), clients=["cursor"])["sessions"])
     batch = page["batch_id"]
     assert not page["last"] and page == Distill(backend.data_dir).open(batch_id=batch)
@@ -243,7 +240,7 @@ def test_pages_resume_without_a_lease_or_lost_notes(manual_fixture):
 def test_pausing_a_shared_session_does_not_permanently_stop_another_batch(manual_fixture):
     backend, root, write = manual_fixture
     write("shared", text="Read this session in two batches.")
-    d = Distill(backend.data_dir)
+    d = Distill(backend.data_dir, archived_only=False)
     first, second = [
         d.open(sessions=d.sessions(project_root=str(root), clients=["cursor"])["sessions"])
         for _ in range(2)
@@ -307,7 +304,7 @@ def test_project_file_quotes_are_checked_in_scope(manual_fixture):
     policy = "Use a separate release receipt for each project."
     (root / "policy.txt").write_text(policy, encoding="utf-8")
     write("policy", text="Check the release policy.")
-    d = Distill(backend.data_dir)
+    d = Distill(backend.data_dir, archived_only=False)
     sessions = d.sessions(project_root=str(root), clients=["cursor"])["sessions"]
     page = d.open(sessions=sessions, project_root=str(root))
     note = {"title": "Release policy", "text": policy, "quote": {"file": "../other.txt", "quote": policy}}
@@ -349,11 +346,13 @@ def test_changed_condition_is_not_confirmed_by_similarity(archive):
     _rewrite(path, raw, _message("user", after), _message("assistant", "OK."))
     page = _open(d)
     candidate = {"title": "Different export title", "text": after}
-    result = d.save(page, [candidate])
+    old, = page["related"]
+    assert old["statement"] == before
+    result = d.save(page, [dict(candidate, confirm=old["choice"])])
     assert result["error"] == "needs_review" and before in str(result["issues"])
     assert after not in str(d.find(page, "export", where="knowledge")["matches"])
-    result = d.save(page, [], outcome="The expiry period needs clarification.")
-    assert result["success"] and not result["knowledge_changes"], result
+    result = d.save(page, [dict(candidate, replace=old["choice"])])
+    assert result["removed_count"] == 1 and result["knowledge_changes"][0]["statement"] == after
 
 
 def test_claim_digest_covers_stored_text_and_quote_keeps_original_spacing(archive):

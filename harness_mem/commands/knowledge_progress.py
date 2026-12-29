@@ -44,6 +44,9 @@ def progress(root, *, readonly=False):
               hints TEXT DEFAULT '[]', state TEXT DEFAULT 'pending', token TEXT, request TEXT,
               receipt TEXT, saved INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS aliases (ref TEXT PRIMARY KEY, job TEXT);
+            CREATE TABLE IF NOT EXISTS cleanup(
+              job TEXT PRIMARY KEY, client TEXT NOT NULL, identity TEXT NOT NULL, seal TEXT NOT NULL,
+              batch TEXT, token TEXT UNIQUE, intent TEXT, committed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS namespaces (root TEXT PRIMARY KEY, project TEXT UNIQUE);
         """)
         with db:
@@ -109,8 +112,11 @@ def check(root, row):
             return "needs_verification"
         if proof["note"] and sha256(note_path(root, row["job"]).read_bytes()).hexdigest() != proof["note"]:
             return "needs_verification"
-        if not proof["note"] and not proof["bindings"]:
-            return "needs_verification"
+        if not proof["note"]:
+            if proof.get("pending") or proof.get("conflicts") or proof.get("explicit_notes"):
+                return "needs_verification"
+            if not proof["bindings"] and not (proof.get("skip_verified") and row["state"] == "skipped"):
+                return "needs_verification"
         return row["state"]
     except (OSError, TypeError, ValueError, KeyError, sqlite3.Error):
         return "needs_verification"
@@ -159,7 +165,7 @@ def _lookup(root, db, row):
         return None
     from harness_mem.commands.knowledge_pages import _selection
     try:
-        _, _, verified = _selection(root, [row], None, False)
+        _, _, verified = _selection(root, [row], None, row.get("archive_state") == "archived")
     except (ValueError, OSError):
         return None
     return db.execute("SELECT * FROM work WHERE job=?", (verified[0][-1],)).fetchone()

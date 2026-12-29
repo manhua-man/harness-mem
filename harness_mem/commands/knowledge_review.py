@@ -294,7 +294,45 @@ class Review(NoteSource):
         return {"success": True, "matches": matches, "passage": passage,
                 "more": offset + 8 if len(rows) > offset + 8 else None}
 
-    def validate(self, item, owner):
+    def validate_packet(self, item, owner):
+        """Locate a temporary anchor. Semantic support and recency are reviewed by the author."""
+        text = prose(item.get("text"), "text")
+        quote = item.get("quote", item["text"].strip())
+        if not isinstance(quote, str):
+            if "m" in item:
+                raise ReviewNeeded("m 只与单段文字引文配合使用。")
+            return self.validate(item, owner, packet=True)
+
+        def clean(value):
+            return re.sub(r"\s+", "", value).strip("。；，.*")
+
+        key = clean(quote)
+        number = item.get("m")
+        if not key or ("m" in item and (type(number) is not int or number < 1)):
+            raise ReviewNeeded("请提供原话和有效发言编号。")
+        hits = {i: role for i, (_, role, _, body) in enumerate(self.messages, 1)
+                if (key in clean(body) if number else quote in body)}
+        if number not in hits:
+            if len(hits) != 1:
+                raise ReviewNeeded("原话缺失或有多处，请核对发言编号和原句。", matches=len(hits))
+            number, = hits
+        return self._attribution(text, hits[number])
+
+    def _attribution(self, text, role):
+        if not codex_origin_allows_user_statements(self.native.codex_session_origin):
+            if re.search(r"用户(?:已|明确)?(?:要求|决定|偏好|确认|授权|同意|批准)|明确要求|\buser (?:approved|decided|requested)\b", text, re.I):
+                raise ReviewNeeded("委派或未知来源不能证明用户决定。")
+            if role == "user":
+                return {"text": text, "source": {"kind": "task_instruction"}}
+        if role == "assistant":
+            if re.search(r"用户(?:已|明确)?(?:批准|同意|授权|确认)|\buser (?:approved|authorized)\b", text, re.I):
+                raise ReviewNeeded("助手记述不能代替用户授权。")
+            if not text.startswith("助手当时记述（未独立核实）"):
+                text = "助手当时记述（未独立核实） " + text
+            return {"text": text, "source": dict(kind="source_report", speaker=role, scope="account_only")}
+        return {"text": text, "source": dict(kind="user_statement", speaker=role)}
+
+    def validate(self, item, owner, *, packet=False):
         text = prose(item.get("text"), "text")
         quotes = item.get("quote", item["text"].strip())
         if owner != self.job.project_name and any(isinstance(q, dict) and "file" in q
@@ -316,6 +354,8 @@ class Review(NoteSource):
                     native=self.tool_trace if review["operations"] else None, client=self.job.client)
             except ValueError as error:
                 raise ReviewNeeded("请核对文件内容、工具调用类型、结果与正文中对应的表述。") from error
+        if packet and basis in {"source_report", "user_statement"} and not review["operations"]:
+            return self._attribution(text, "assistant" if basis == "source_report" else "user")
         _check_claim(self, text, refs, review)
         source = {"kind": basis}
         if basis == "source_report":

@@ -319,13 +319,22 @@ def _archive_states(db: sqlite3.Connection, session_id: str | None = None) -> di
     if not {"composerId", "isArchived"} <= columns:
         return {}
     states: dict[str, str] = {}
-    query = "SELECT composerId, isArchived FROM composerHeaders"
+    header = ", value" if "value" in columns else ""
+    query = "SELECT composerId, isArchived" + header + " FROM composerHeaders"
     rows = (db.execute(query) if session_id is None else
             db.execute(query + " WHERE composerId COLLATE BINARY = ?", (session_id,)))
-    for identity, value in rows:
+    for identity, value, *extra in rows:
         if not isinstance(identity, str) or not identity:
             continue
         state = {0: "not_archived", 1: "archived"}.get(value, "unknown") if type(value) is int else "unknown"
+        if extra and state == "archived":
+            try:
+                data = json.loads(extra[0])
+            except (ValueError, TypeError):
+                data = None
+            if (not isinstance(data, dict) or data.get("composerId") != identity
+                    or data.get("isArchived") is not True):
+                state = "unknown"
         states[identity] = state if identity not in states else "unknown"
     return states
 
@@ -456,6 +465,8 @@ def enumerate_source_records(
                         raise CursorHistoryError("cursor_sqlite_bubble_identity_mismatch")
                 raw = cursor_transcript_bytes([(key, value), *bubbles])
                 archive_state = archive_states.get(session_id, "unknown")
+                if "isArchived" in composer and composer["isArchived"] is not True and archive_state == "archived":
+                    archive_state = "unknown"
                 cleanup_primary_sha256 = None
                 if selected_read and archive_state == "archived":
                     from harness_mem.adapters.cursor.sqlite_cleanup import CursorCleanupBlocked, capture_primary_witness

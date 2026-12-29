@@ -233,7 +233,8 @@ def test_one_save_binds_conditions_and_uses_no_draft_or_question_replay(archive,
     result = d.save(page, [note], session_notes=[ONCE])
     assert result["readback_verified"] and result["knowledge_changes"][0]["statement"] == RULE
     assert ONCE in Path(result["note"]["path"]).read_text(encoding="utf-8")
-    assert RULE in queries
+    assert not queries  # readback uses a new database connection
+    assert any(x["statement"] == RULE for x in search(RULE, data_dir=d.data_dir)["memories"])
     assert not (d.data_dir / "transcript_ledger.sqlite").exists()
 
 
@@ -246,5 +247,6 @@ def test_long_last_message_does_not_break_the_receipt_after_commit(archive):
     outcome = "The long request only concerns this rehearsal."
     result = d.save(page, [], outcome=outcome)
     assert result["success"] and not result["knowledge_changes"], result
-    assert outcome in Path(result["note"]["path"]).read_text(encoding="utf8")
+    assert result["note"] is None
+    assert not (d.data_dir / "distill-notes").exists()
     assert d.open(batch_id=page["batch_id"])["status"] == "completed"

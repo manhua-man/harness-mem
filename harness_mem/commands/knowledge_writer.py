@@ -8,7 +8,6 @@ import json
 import re
 import sqlite3
 
-import harness_mem.search as search
 from harness_mem.commands.manual_notes import _body, _choice, _shared_phrases, _show, _similar
 from harness_mem.commands.note_source import ReviewNeeded, line
 from harness_mem.core.schemas.knowledge import KnowledgeEntry, entry_version_snapshot
@@ -21,15 +20,17 @@ from harness_mem.storage.store_v2_migration import _legacy_json_paths
 
 _PRIVATE = re.compile(
     r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b|rollout-[^\s]*\.jsonl|"
-    r"codex://threads/|(?:sk-|ghp_|xox[baprs]-)[\w-]{18,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"codex://threads/|(?:sk-|ghp_|github_pat_|xox[baprs]-)[\w-]{13,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
 )
-_FIELDS = {"title", "text", "quote", "owner", "project", "topic", "why", "replace", "confirm", "keep_both"}
+_FIELDS = {"title", "text", "quote", "m", "owner", "project", "topic", "why", "replace", "confirm", "keep_both"}
 
 
 def related(root, project, query, *, automatic=False, offset=0):
     if type(offset) is not int or offset < 0 or not isinstance(query, str) or not (automatic or query.strip()):
         raise ValueError("请提供非空查询和有效起点。")
     entries, kinds = read_current_rows(root, project)
+    if automatic and len(entries) <= 8 and sum(len(e.title) + len(_body(e)) for e in entries) <= 8000:
+        return dict(matches=[_show(e, kinds) for e in entries], more=None)
     ranked = rank_current_knowledge(entries, query=query, project_name=project, data_dir=root,
                                     source_context=automatic, source_kinds=kinds)
     if automatic:
@@ -48,7 +49,7 @@ def _clean(value, field, session_id):
     return text
 
 
-def _prepare(item, project, validate, session_id):
+def _prepare(item, project, validate, session_id, packet, allowed_owners):
     if not isinstance(item, dict) or set(item) - _FIELDS or type(item.get("keep_both", False)) is not bool:
         raise ReviewNeeded("检查笔记字段和 keep_both 类型。")
     owner = _clean(item.get("owner", item.get("project", project)), "owner", session_id)
@@ -64,9 +65,11 @@ def _prepare(item, project, validate, session_id):
     if not isinstance(path, list) or not path:
         raise ReviewNeeded("topic 需要一个主题或一组层级名称。")
     path = [_clean(part, "topic", session_id) for part in path]
-    if "why" in item:
+    if "why" in item and (not packet or item["why"] != ""):
         _clean(item["why"], "why", session_id)
-    if "replace" in item and "why" not in item:
+    if packet and owner != project and owner not in allowed_owners:
+        raise ReviewNeeded("知识必须属于已选项目。")
+    if not packet and "replace" in item and "why" not in item:
         raise ReviewNeeded("替换时需要通过 why 说明理由。")
     if sum(("replace" in item, "confirm" in item, item.get("keep_both", False))) > 1:
         raise ReviewNeeded("replace、confirm 和 keep_both 只能选择一种。")
@@ -82,7 +85,7 @@ def _same(left, right):
     return " ".join(left.split()) == " ".join(right.split())
 
 
-def _compare_notes(item, entry, previous):
+def _compare_notes(item, entry, previous, packet):
     for index, other in previous.items():
         same_title = entry.title.casefold() == other.title.casefold()
         if entry.project_name != other.project_name:
@@ -91,11 +94,44 @@ def _compare_notes(item, entry, previous):
             continue
         if _same(entry.statement, other.statement):
             raise ReviewNeeded("同一次提交中已有相同正文。", other_note=index)
-        if (same_title or _similar(entry.statement, other.statement)) and not item.get("keep_both"):
+        if (same_title or (not packet and (_similar(entry.statement, other.statement) or _review_overlap(item, other)))) and not item.get("keep_both"):
             raise ReviewNeeded("同次提交中已有同名或近似笔记，请合并或明确 keep_both。", other_note=index)
 
 
-def _decision(item, entry, current, kinds, source):
+def _review_overlap(item, old):
+    # Recall candidates only. A matching passage is not proof of equivalence.
+    body = _body(old).strip()
+    quotes = item.get("quote", ())
+    if isinstance(quotes, str):
+        quotes = [quotes]
+    if isinstance(quotes, (list, tuple)):
+        # Count distinct matched positions. Repeating a short quote cannot inflate coverage.
+        covered = set()
+        reference = " ".join(body.casefold().split())
+        for q in quotes:
+            if not isinstance(q, str):
+                continue
+            excerpt = " ".join(q.casefold().split())
+            if not excerpt:
+                continue
+            if excerpt == reference or (len(reference) >= 32 and reference in excerpt):
+                return True
+            offset = reference.find(excerpt)
+            if offset >= 0 and len(excerpt) >= 6:
+                covered.update(range(offset, offset + len(excerpt)))
+        if len(covered) >= 32 or (len(covered) >= 12 and len(covered) >= 0.55 * len(reference)):
+            return True
+    def terms(value):
+        tokens = set(re.findall(r"[a-z0-9][a-z0-9_-]{2,}", value.casefold()))
+        tokens -= {"the", "and", "with", "for", "this", "that", "from", "are", "can", "each"}
+        for run in re.findall(r"[\u3400-\u9fff]{3,}", value):
+            tokens.update(run[i:i+3] for i in range(len(run)-2))
+        return tokens
+    a, b = terms(item["text"]), terms(body)
+    return len(a & b) >= 5 and len(a & b) / max(len(a), len(b)) >= 0.60
+
+
+def _decision(item, entry, current, kinds, source, packet):
     # Old reports embed attribution in a separate object. The new statement
     # carries it as prose. Compare the authored body only for the same speaker.
     def identical(old):
@@ -117,11 +153,34 @@ def _decision(item, entry, current, kinds, source):
         if any(e is not target and identical(e) for e in current):
             raise ReviewNeeded("替换后的正文与另一条旧知识重复。")
         return "replaced", target
+    if packet:
+        same = next((e for e in current if identical(e)), None)
+        if same:
+            return "confirmed", same
+        # An exact previous decision quoted verbatim (also in multiple fragments)
+        # is an identifiable target. Never infer equivalence from a similarity score.
+        anchor = item.get("quote")
+
+        def cites(old):
+            body = _body(old)
+            if isinstance(anchor, str):
+                return _same(anchor, body)
+            return (isinstance(anchor, list) and len(anchor) > 1
+                    and all(isinstance(q, str) and q.strip() and q in body for q in anchor))
+
+        existing = [e for e in current if e.title.casefold() == entry.title.casefold() or cites(e)]
+        if existing and not item.get("keep_both"):
+            raise ReviewNeeded("标题或引用原句对应已有知识，请核对后确认、替换或明确并存。", existing=[_show(e, kinds) for e in existing])
+        return "added", None
     matches = [e for e in current if e.title.casefold() == entry.title.casefold() or identical(e)
                or _similar(entry.statement, _body(e)) or _similar(item["text"], _body(e))]
     exact = [e for e in matches if identical(e)]
     if len(matches) == len(exact) == 1 and not item.get("keep_both"):
         return "confirmed", exact[0]
+    if not matches and not item.get("keep_both"):
+        possible = [old for old in current if _review_overlap(item, old)]
+        if possible:
+            raise ReviewNeeded("候选与已有知识共享引文或多项内容，请核对限制和适用范围。", existing=[_show(e, kinds) for e in possible[:5]])
     if exact or (matches and not item.get("keep_both")):
         raise ReviewNeeded("已存在同名或近似知识，请核对后确认、替换或分别保留不同结论。",
                            existing=[_show(e, kinds) for e in matches])
@@ -132,7 +191,7 @@ def _version(entry):
     return entry_version_snapshot(entry)["version"]
 
 
-def _plan(store, drafts, items, sources):
+def _plan(store, drafts, items, sources, packet):
     entries, kinds = read_current_rows(store.data_dir, None)
     changes, bindings, issues = [], [], []
     for index, entry in drafts.items():
@@ -140,7 +199,7 @@ def _plan(store, drafts, items, sources):
         owner = entry.project_name
         try:
             current = [e for e in entries if e.effective_project == owner]
-            action, target = _decision(item, entry, current, kinds, sources[index - 1])
+            action, target = _decision(item, entry, current, kinds, sources[index], packet)
             if target and any(b["id"] == target.id and b["project"] == owner for b in bindings):
                 raise ReviewNeeded("同一旧知识只能处理一次。")
         except ReviewNeeded as exc:
@@ -227,14 +286,6 @@ def _receipt(root, bindings, sources, replay):
             entries = _readback(store, bindings, allow_replacements=False)
     for binding, entry, source in zip(bindings, entries, sources):
         row = _show(entry)
-        result = search.search(query=entry.statement, scope="project", project_name=entry.effective_project,
-                               data_dir=root, mode="knowledge", detail="full",
-                               budget_tokens=16000 + len(entry.statement.encode()) * 4)
-        if result.get("status") != "answered" or not any(
-            r.get("title") == row["title"] and r.get("statement") == row["statement"]
-            for r in result["memories"]
-        ):
-            raise ValueError("knowledge search readback failed")
         if binding["change"] != "confirmed":
             change = dict(change=binding["change"], module=row["module"], title=row["title"],
                           statement=row["statement"], project=entry.effective_project)
@@ -260,20 +311,21 @@ def replay(root, bindings):
         return dict(success=False, error="knowledge_version_changed", readback_verified=False)
 
 
-def submit(root, project, notes, *, transaction_id, validate, session_id, request_digest=None):
-    """Validate the whole request before mutating any knowledge or committing a receipt."""
+def submit(root, project, notes, *, transaction_id, validate, session_id, request_digest=None,
+           packet=False, allowed_owners=()):
+    """Commit admissible Packet entries once. Legacy batches still require an all-valid request."""
     if not isinstance(notes, list):
         raise ValueError("notes 需要列表。")
-    drafts, sources, issues = {}, [], []
+    drafts, sources, issues = {}, {}, []
     for index, item in enumerate(notes, 1):
         try:
-            entry, source = _prepare(item, project, validate, session_id)
-            _compare_notes(item, entry, drafts)
+            entry, source = _prepare(item, project, validate, session_id, packet, allowed_owners)
+            _compare_notes(item, entry, drafts, packet)
             drafts[index] = entry
-            sources.append(source)
+            sources[index] = source
         except ReviewNeeded as exc:
             issues.append(dict(note=index, **exc.issue))
-    if issues:
+    if issues and (not packet or not drafts):
         return dict(success=False, error="needs_review", issues=issues)
     key = "distill:" + sha256(transaction_id.encode()).hexdigest()
     request = sha256(json.dumps([project, notes, request_digest], sort_keys=True, ensure_ascii=False,
@@ -291,16 +343,24 @@ def submit(root, project, notes, *, transaction_id, validate, session_id, reques
                 if previous["knowledge"]["request"] != request:
                     return dict(success=False, error="different_committed_request")
                 bindings = previous["knowledge"]["bindings"]
+                issues = [dict(note=i, reason="请重新核对未提交条目。")
+                          for i in previous["knowledge"].get("rejected", [])]
             elif not drafts:
                 return _receipt(root, [], [], False)
             else:
-                mutations, bindings, issues = _plan(store, drafts, notes, sources)
-                if issues:
+                mutations, bindings, blocked = _plan(store, drafts, notes, sources, packet)
+                issues.extend(blocked)
+                if not bindings or (issues and not packet):
                     return dict(success=False, error="needs_review", issues=issues)
                 store.apply_payload_transaction(idempotency_key=key, mutations=mutations,
                                                 expected_data_version=before,
-                                                knowledge_receipt=dict(request=request, bindings=bindings))
-        return _receipt(root, bindings, sources, bool(previous))
+                                                knowledge_receipt=dict(request=request, bindings=bindings,
+                                                                       rejected=[i["note"] for i in issues]))
+        rejected = {i["note"] for i in issues}
+        result = _receipt(root, bindings, [src for i, src in sources.items() if i not in rejected], bool(previous))
+        if issues:
+            result.update(issues=issues, partial_count=len(issues))
+        return result
     except CanonicalTransactionError:
         return dict(success=False, error="needs_review", issues=[dict(reason="知识已变化，请重新核对。")])
     except (OSError, sqlite3.Error, TypeError, ValueError, KeyError):

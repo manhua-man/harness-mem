@@ -307,7 +307,7 @@ def test_claude_manual_selection_proves_authors_among_host_records(tmp_path, mon
     source.write_text("\n".join(json.dumps(dict(row, cwd=str(root), sessionId=source.stem))
                                 for row in [*host_records, *turns]), encoding="utf-8")
     digest = sha256_bytes(source.read_bytes())
-    agent = Distill(tmp_path / "data")
+    agent = Distill(tmp_path / "data", archived_only=False)
     row, = agent.sessions(project_root=str(root), clients=["claude-code"])["sessions"]
     assert row["ownership"] == "project" and agent.source(row)["success"]
     page = agent.open(sessions=[row], project_root=str(root))

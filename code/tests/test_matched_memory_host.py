@@ -133,7 +133,7 @@ def test_isolated_device_host_lists_and_prepares_without_a_source_directory(expe
     original = source.read_bytes()
     rewrite(experiment, device_scope=True, project_name="global")
     from harness_mem.distill import Distill
-    workflow = Distill(payload["data_dir"])
+    workflow = Distill(payload["data_dir"], archived_only=False)
     monkeypatch.setenv("CODEX_HOME", payload["native_root"])
     inventory = workflow.sessions(clients=["codex"])
     assert inventory["scope"] == "all" and len(inventory["sessions"]) == 1, inventory
@@ -270,7 +270,7 @@ def test_agent_source_read_is_bounded_and_prepare_uses_isolated_data(experiment,
     payload, _, source = experiment
     data = Path(payload["data_dir"])
     monkeypatch.setenv("CODEX_HOME", payload["native_root"])
-    workflow = Distill(data)
+    workflow = Distill(data, archived_only=False)
     inventory = workflow.sessions(project_root=payload["project_root"], clients=["codex"])
     selected, = inventory["sessions"]
     assert selected["session_id"] == payload["session_ids"][0]

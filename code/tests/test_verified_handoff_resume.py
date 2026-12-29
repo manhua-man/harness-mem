@@ -17,7 +17,7 @@ def test_saved_handoff_advances_to_next_session_after_restart(manual_fixture, sc
     backend, root, write = manual_fixture
     write("a")
     write("b")
-    agent = Distill(backend.data_dir)
+    agent = Distill(backend.data_dir, archived_only=False)
     options = {"project_root": str(root)} if scope == "project" else {}
     rows = agent.sessions(clients=["cursor"], **options)["sessions"]
     first = agent.open(sessions=rows, **options)
@@ -53,7 +53,7 @@ def test_saved_handoff_advances_to_next_session_after_restart(manual_fixture, sc
 def test_retry_only_reopens_proven_no_write_handoff(manual_fixture, damage):
     backend, root, write = manual_fixture
     write("first")
-    agent = Distill(backend.data_dir)
+    agent = Distill(backend.data_dir, archived_only=False)
     rows = agent.sessions(clients=["cursor"])["sessions"]
     first = agent.open(sessions=rows)
     task = "Verify the result."

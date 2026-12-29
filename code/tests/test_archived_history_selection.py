@@ -54,6 +54,12 @@ def native_archives(tmp_path, monkeypatch):
             "type": "session_meta", "payload": {"id": identity, "cwd": str(root)},
         }) + "\n", encoding="utf-8")
 
+    with closing(sqlite3.connect(tmp_path / "state_5.sqlite")) as state, state:
+        state.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, archived INTEGER, is_pinned INTEGER, rollout_path TEXT)")
+        state.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id,status)")
+        state.execute("INSERT INTO threads VALUES ('codex-closed',1,0,?)",
+                      (str(codex_archive / "rollout-codex-closed.jsonl"),))
+
     def adapter(client):
         if client == "cursor":
             return CursorAdapter(None, sqlite_databases=(database, workspace_db))
@@ -462,3 +468,159 @@ def test_cursor_cross_store_cleanup_preserves_results_and_retries(native_archive
             assert replay["sessions"][0]["reason_codes"] == ["cursor_cleanup_absence_unverified"], replay
     finally:
         asyncio.run(reopened.close())
+
+# The tests above exercise the legacy MCP workflow. Exercise the shipped
+# knowledge entry point too, including the default and the actual write gate.
+@pytest.mark.parametrize("mode", ["preview", "revoke", "auto", "pending", "crash"])
+def test_distill_verified_cursor_archive(native_archives, tmp_path, monkeypatch, mode):
+    from harness_mem.distill import Distill
+    from harness_mem.adapters.cursor import archive_cleanup as cleanup
+
+    root, database, _, _handlers = native_archives
+    data = tmp_path / "knowledge"
+    d = Distill(data, auto_cleanup=mode == "auto")
+    rows = d.sessions(clients=["cursor"])["sessions"]
+    assert [r["session_id"] for r in rows] == ["closed"]
+    page = d.open(sessions=rows)
+    batch = page["batch_id"]
+    assert d.cleanup(batch, apply=True)["error"] == "batch_not_verified"
+    saved = d.save(page, [], outcome="This was only a greeting.",
+                   pending=["Check with the owner."] if mode == "pending" else [])
+    assert saved["readback_verified"], saved
+    before = _sqlite_records(database)
+    preview = d.cleanup(batch)
+    assert _sqlite_records(database) == before
+    if mode == "pending":
+        assert d.cleanup(batch, apply=True)["sessions"][0]["reason"] == "review_incomplete"
+        assert _sqlite_records(database) == before
+        return
+    assert preview["counts"] == {"ready": 1}
+    if mode == "revoke":
+        real = cleanup.delete
+
+        def reopen(item, auth):
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("UPDATE composerHeaders SET isArchived=0 WHERE composerId='closed'")
+            return real(item, auth)
+
+        monkeypatch.setattr(cleanup, "delete", reopen)
+        assert d.cleanup(batch, apply=True)["counts"] == {"retained": 1}
+        assert _sqlite_records(database)["cursorDiskKV"] == before["cursorDiskKV"]
+        assert Distill(data).cleanup(apply=True)["sessions"] == []
+        return
+    if mode == "crash":
+        with monkeypatch.context() as patch:
+            def stop(*args):
+                raise InterruptedError
+            patch.setattr(cleanup, "finish", stop)
+            assert d.cleanup(batch, apply=True)["counts"] == {"retained": 1}
+        assert Distill(data).cleanup()["counts"] == {"recoverable": 1}
+        result = Distill(data).cleanup(apply=True)
+    elif mode == "auto":
+        result = d.open(batch_id=batch)["cleanup"]
+    else:
+        assert "cleanup" not in d.open(batch_id=batch)
+        result = d.cleanup(batch, apply=True)
+    assert result["counts"] == {"deleted": 1}
+    after = _sqlite_records(database)
+    assert after["composerHeaders"] == [x for x in before["composerHeaders"] if x[0] != "closed"]
+    assert after["cursorDiskKV"] == [x for x in before["cursorDiskKV"] if "closed" not in x[0].split(":")]
+    assert before["ItemTable"] == after["ItemTable"]
+    assert not list((data / "cursor-cleanup-backups").glob("*"))
+    assert not Distill(data).cleanup(apply=True)["sessions"]
+
+
+def test_codex_archive_requires_current_native_index(native_archives, tmp_path):
+    from harness_mem.distill import Distill
+
+    d = Distill(tmp_path / "knowledge")
+    assert [r["session_id"] for r in d.sessions(clients=["codex"])["sessions"]] == ["codex-closed"]
+    with closing(sqlite3.connect(tmp_path / "state_5.sqlite")) as db, db:
+        db.execute("UPDATE threads SET archived=0")
+    assert not d.sessions(clients=["codex"])["sessions"]
+    assert (tmp_path / "archived_sessions/rollout-codex-closed.jsonl").exists()
+
+
+def test_opencode_v2_can_distill_but_never_delete(tmp_path, monkeypatch):
+    from harness_mem.adapters.opencode import OpenCodeAdapter
+    from harness_mem.distill import Distill
+
+    path = tmp_path / "opencode.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE session_v2(id TEXT PRIMARY KEY, directory, title, time_created, time_updated,
+                                    time_archived, time_busy, time_idle);
+            CREATE TABLE session_message(id, session_id, time_created, type, data);
+            CREATE TABLE session_part(ordinal, session_id, message_id, type, data);
+            INSERT INTO session_message VALUES('m','done',1000,'user','{}');
+            INSERT INTO session_part VALUES(0,'done','m','text','{"text":"Use blue for the dashboard."}');
+        """)
+        for sid, stamp, busy in (("done", 3100, 0), ("open", None, 0), ("busy", 3100, 4100)):
+            db.execute("INSERT INTO session_v2 VALUES(?,?,?,1000,2000,?,?,3000)",
+                       (sid, str(tmp_path), "Dashboard", stamp, busy))
+    before = path.read_bytes()
+    monkeypatch.setattr(session_inventory, "build_inspection_adapter",
+                        lambda client: OpenCodeAdapter(None, database_path=path))
+    d = Distill(tmp_path / "knowledge", auto_cleanup=True)
+    rows = d.sessions(clients=["opencode"])["sessions"]
+    assert [r["session_id"] for r in rows] == ["done"]
+    page = d.open(sessions=rows)
+    assert d.save(page, [{"title": "Dashboard color", "text": "Use blue for the dashboard."}])["readback_verified"]
+    batch = page["batch_id"]
+    assert d.open(batch_id=batch)["cleanup"]["sessions"][0]["reason"] == "opencode_distill_only"
+    assert d.cleanup(batch, apply=True)["sessions"][0]["reason"] == "opencode_distill_only"
+    assert not d.cleanup(apply=True)["sessions"]
+    assert path.read_bytes() == before
+
+
+def test_conflicting_cursor_archive_header_is_not_admitted(native_archives, tmp_path):
+    from harness_mem.distill import Distill
+
+    _root, database, _, _handlers = native_archives
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("ALTER TABLE composerHeaders ADD COLUMN value TEXT")
+        db.execute("UPDATE composerHeaders SET value=? WHERE composerId='closed'",
+                   (json.dumps({"composerId": "closed", "isArchived": False}),))
+    assert Distill(tmp_path / "knowledge").sessions(clients=["cursor"])["sessions"] == []
+
+
+def test_first_recovery_has_no_work_or_side_effects(tmp_path):
+    from harness_mem.distill import Distill
+
+    root = tmp_path / "empty"
+    d = Distill(root)
+    assert d.cleanup(apply=True) == {"success": True, "applied": True, "counts": {}, "sessions": []}
+    with pytest.raises(TypeError):
+        d.cleanup(apply="false")
+    with pytest.raises(TypeError):
+        Distill(root, auto_cleanup="false")
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_cursor_partial_retry_never_clears_unreviewed_work(native_archives, tmp_path, revoked):
+    from harness_mem.distill import Distill
+
+    _, database, _, _ = native_archives
+    data = tmp_path / "partial"
+    d = Distill(data, auto_cleanup=True)
+    page = d.open(sessions=d.sessions(clients=["cursor"])["sessions"])
+    batch = page["batch_id"]
+    note = dict(m=1, title="Greeting", text="Hello there", quote="Hello there")
+    partial = d.save(page, [note, dict(note, quote="missing")], pending=["Verify the decision."])
+    assert partial["saved"] == 1 and partial["status"] == "pending"
+    assert d.cleanup(batch, apply=True)["error"] == "batch_not_verified"
+    retry = Distill(data).open(batch_id=batch)
+    before = _sqlite_records(database)
+    if revoked:
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE composerHeaders SET isArchived=0 WHERE composerId='closed'")
+        with pytest.raises(ValueError):
+            d.save(retry, [], outcome="Unsupported item.")
+        assert d.sessions(batch_id=batch)["sessions"][0]["status"] == "pending"
+    else:
+        assert d.save(retry, [], outcome="Unsupported item.")["status"] == "completed"
+        result = d.open(batch_id=batch)
+        assert result["cleanup"]["sessions"][0]["reason"] == "review_incomplete"
+        assert result["unfinished_work"] == ["Verify the decision."]
+    assert _sqlite_records(database)["cursorDiskKV"] == before["cursorDiskKV"]

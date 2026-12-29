@@ -11,7 +11,7 @@ from test_manual_session_flow import manual_fixture as manual_fixture
 def test_retry_after_native_binding_failed_owns_its_checkpoints(manual_fixture, monkeypatch, device_scope):
     backend, root, write = manual_fixture
     write("retry-binding")
-    agent = Distill(backend.data_dir)
+    agent = Distill(backend.data_dir, archived_only=False)
     scope = {} if device_scope else {"project_root": str(root)}
     rows = agent.sessions(clients=["cursor"], **scope)["sessions"]
     existing = agent.open(sessions=rows, **scope)
@@ -51,7 +51,7 @@ def test_default_manual_reading_resumes_from_the_next_complete_chunk(manual_fixt
                 stream.write("\n" + json.dumps({
                     "role": role, "message": {"content": [{"type": "text", "text": content}]},
                 }))
-    agent = Distill(backend.data_dir)
+    agent = Distill(backend.data_dir, archived_only=False)
     inventory = agent.sessions(project_root=str(root), clients=["cursor"])
     packet = agent.open(sessions=inventory["sessions"], project_root=str(root))
     assert packet["success"] and packet["total"] >= 4, packet
@@ -65,7 +65,7 @@ def test_default_manual_reading_resumes_from_the_next_complete_chunk(manual_fixt
         packet = agent.advance(packet, note=f"Read page {len(pages)}")
         if len(pages) == 1:
             assert agent.open(batch_id=batch_id, pause=True)["paused"]
-            agent = Distill(backend.data_dir)
+            agent = Distill(backend.data_dir, archived_only=False)
             assert agent.open(batch_id=batch_id)["paused"]
             packet = agent.open(batch_id=batch_id, continue_batch=True)
         else:

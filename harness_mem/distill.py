@@ -118,23 +118,28 @@ class LegacyDistill:
 
 
 class Distill:
-    """Read native pages on demand and persist only the Agent's final knowledge."""
+    """Review archived conversations through temporary packets and persist only the Agent's final knowledge."""
 
-    def __init__(self, data_dir: str | Path | None = None):
+    def __init__(self, data_dir: str | Path | None = None, *, auto_cleanup: bool = False, archived_only: bool = True):
+        if type(auto_cleanup) is not bool:
+            raise TypeError("auto_cleanup must be a boolean")
+        self._archived_only = archived_only
+        self._auto_cleanup = auto_cleanup
         self.data_dir = Path(data_dir) if data_dir is not None else resolve_default_data_dir()
 
     source = LegacyDistill.source
 
     def sessions(
         self, *, project_root: str | None = None, clients: list[str] | None = None,
-        project_name: str | None = None, archived_only: bool = False, batch_id: str | None = None,
+        project_name: str | None = None, archived_only: bool | None = None, batch_id: str | None = None,
     ) -> dict:
         if batch_id and batch_id.startswith(knowledge_pages.PREFIX):
             return knowledge_progress.status(self.data_dir, batch_id, project_root, project_name)
         if batch_id:
             from harness_mem.commands.knowledge_legacy import Resume
             return Resume(self.data_dir).sessions(project_root=project_root, clients=clients, project_name=project_name,
-                                                  archived_only=archived_only, batch_id=batch_id)
+                                                  archived_only=bool(archived_only), batch_id=batch_id)
+        archived_only = self._archived_only if archived_only is None else archived_only
         result = tool_inspect_sessions(
             project_root=project_root, project_name=project_name, clients=clients,
             archived_only=archived_only, _data_dir=self.data_dir,
@@ -143,22 +148,32 @@ class Distill:
 
     def open(
         self, *, sessions: list[dict] | None = None, batch_id: str | None = None,
-        project_root: str | None = None, archived_only: bool = False,
+        project_root: str | None = None, archived_only: bool | None = None,
         pause: bool = False, continue_batch: bool = False, retry_failures: bool = False,
     ) -> dict:
         if batch_id and not batch_id.startswith(knowledge_pages.PREFIX):
             from harness_mem.commands.knowledge_legacy import Resume
             return Resume(self.data_dir).open(sessions=sessions, batch_id=batch_id, project_root=project_root,
-                                              archived_only=archived_only, pause=pause, continue_batch=continue_batch,
+                                              archived_only=bool(archived_only), pause=pause, continue_batch=continue_batch,
                                               retry_failures=retry_failures)
-        return knowledge_pages.open_batch(self, sessions, batch_id, project_root, archived_only,
-                                          pause, continue_batch, retry_failures)
+        archived_only = self._archived_only if archived_only is None else archived_only
+        if self._auto_cleanup and not archived_only:
+            raise ValueError("automatic cleanup requires archived sources")
+        if self._auto_cleanup and sessions:
+            self.cleanup(apply=True)
+        result = knowledge_pages.open_batch(self, sessions, batch_id, project_root, archived_only,
+                                            pause, continue_batch, retry_failures)
+        if self._auto_cleanup and result.get("status") == "completed" and result.get("readback_verified"):
+            result["cleanup"] = self.cleanup(result["batch_id"], apply=True)
+        return result
 
     def _act(self, method, page, **args):
         token = page["page"] if isinstance(page, dict) else page
         if token.count(":") == 3 and not token.startswith(knowledge_pages.PREFIX):
             raise ValueError("此页不属于当前批次")
         if not token.startswith(knowledge_pages.PREFIX):
+            if method == "read":
+                raise ValueError("连续回读仅支持 Packet 批次。")
             from harness_mem.commands.knowledge_legacy import Resume
             return getattr(Resume(self.data_dir), method)(page, **args)
         try:
@@ -170,9 +185,15 @@ class Distill:
         self, page: str | dict, notes: list[dict], *, outcome: str | None = None,
         pending: list[str] | None = None, conflicts: list[str] | None = None,
         session_notes: list[str] | None = None, decisions: list[dict] | None = None,
+        allowed_owners: list[str] | None = None,
     ) -> dict:
         """Submit the entire session once. Temporary quotes are checked in memory."""
-        return self._act("save", page, notes=notes, outcome=outcome, decisions=decisions,
+        scope = {}
+        if allowed_owners is not None:
+            if not isinstance(allowed_owners, list) or not all(isinstance(o, str) for o in allowed_owners):
+                raise ValueError("allowed_owners 需要项目名称列表。")
+            scope["allowed_owners"] = sorted(set(allowed_owners))
+        return self._act("save", page, notes=notes, outcome=outcome, decisions=decisions, **scope,
                          pending=[] if pending is None else pending, conflicts=[] if conflicts is None else conflicts,
                          session_notes=[] if session_notes is None else session_notes)
 
@@ -180,12 +201,19 @@ class Distill:
         """Checkpoint an intermediate page without writing knowledge."""
         return self._act("advance", page, note=note)
 
+    def read(self, page: str | dict, start: int, end: int) -> dict:
+        """Read a bounded range of original messages within the selected archive revision."""
+        return self._act("read", page, interval=(start, end))
+
     def find(self, page: str | dict, query: str, *, where: str = "conversation", offset: int = 0) -> dict:
-        """Look up a passage, a tool interaction or this project's existing knowledge."""
+        """Find text, a numbered message, a tool interaction or existing knowledge."""
         return self._act("find", page, query=query, where=where, offset=offset)
 
-    def cleanup(self, batch_id: str, *, apply: bool = False) -> dict:
-        """Knowledge-only batches do not authorize deletion of native files."""
-        if batch_id.startswith(knowledge_pages.PREFIX):
-            return {"success": False, "error": "no_source_deletion_for_knowledge_batches"}
+    def cleanup(self, batch_id: str | None = None, *, apply: bool = False) -> dict:
+        """Preview or apply completed archive cleanup. Omit the ID to recover existing intents."""
+        if type(apply) is not bool:
+            raise TypeError("apply must be a boolean")
+        if batch_id is None or batch_id.startswith(knowledge_pages.PREFIX):
+            from harness_mem.commands.archive_cleanup import cleanup
+            return cleanup(self.data_dir, batch_id, apply=apply)
         return LegacyDistill(self.data_dir).cleanup(batch_id, apply=apply)

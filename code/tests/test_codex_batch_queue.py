@@ -168,25 +168,51 @@ def test_agent_cannot_access_another_page_or_file():
     assert pages.call("save", dict(page="current", notes=[]))["error"] == "stale_page"
 
 
-def test_only_explicit_primary_sessions_and_verified_completion(monkeypatch):
+def test_archived_primary_and_delegated_sessions_and_verified_completion(monkeypatch):
     class Fake:
         def __init__(self, data):
             assert data == "local"
 
         def sessions(self, **kw):
             if "batch_id" in kw:
-                return {"sessions": [dict(reference_id="r", status="completed")]}
-            rows = [dict(session_id=s, reference_id="r", origin="native",
+                return {"sessions": [dict(reference_id=s, status="completed") for s in ("a", "b")]}
+            assert kw["archived_only"] is True
+            rows = [dict(session_id=s, reference_id=s, origin="native",
                          codex_session_origin={"kind": k}) for s, k in
                     [("a", "primary"), ("b", "delegated"), ("unrelated", "primary")]]
             return {"success": True, "sessions": rows}
 
         def open(self, sessions):
-            assert [r["session_id"] for r in sessions] == ["a"]
+            assert [r["session_id"] for r in sessions] == ["a", "b"]
             return dict(success=True, batch_id="id", status="completed")
 
     monkeypatch.setattr(agent, "Distill", Fake)
     monkeypatch.setattr(agent, "run_agent", lambda *_: pytest.fail("replayed completed session"))
     result = {}
     agent.process({"data": "local"}, ["a", "b", "missing"], result)
-    assert result["done"] == ["a"] and set(result["failed"]) == {"b", "missing"}
+    assert result["done"] == ["a", "b"] and result["failed"] == {"missing": "awaiting_archive"}
+
+
+def test_batch_waits_for_native_archive_and_cleanup_requires_explicit_opt_in(setup, monkeypatch):
+    import io
+    import sys
+
+    home, root, data = setup
+    spawned = []
+    monkeypatch.setattr(cli, "spawn", spawned.append)
+    args = ["enable", "--size", "1", "--wait-seconds", "0"]
+    cli.main(args)
+    with closing(queue.connect(root)) as db:
+        assert not queue.settings(db)["cleanup"]
+        assert queue.enqueue(db, home, event(home, "active"))
+        queue.work(root, agent.process, lambda _: False)
+        assert queue.status(db)["counts"] == {"waiting_archive": 1}
+        assert not data.exists()
+        cli.main([*args, "--cleanup"])
+        assert queue.settings(db)["cleanup"]
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"hook_event_name": "SessionStart"})))
+        cli.main(["hook"])
+        assert spawned == [home]
+        assert queue.status(db)["counts"] == {"pending": 1}
+        cli.main(args)
+        assert not queue.settings(db)["cleanup"]

@@ -25,13 +25,15 @@ def test_several_knowledge_owners_share_one_verified_source(archive):
     ]
     assert not d.save(page, [dict(notes[0], owner="../billing"), *notes[1:]])["success"]
     assert list_projects() == []
-    result = Distill().save(page, notes)
+    assert not d.save(page, notes)["success"]
+    owners = ["billing", "studio"]
+    result = Distill().save(page, notes, allowed_owners=owners)
     assert result.get("readback_verified"), result
     assert len(result["knowledge_changes"]) == 3
     receipts, exports, renders = result["knowledge_changes"]
     assert receipts["source"]["speaker"] == "assistant" and receipts["source"]["scope"] == "account_only"
     assert exports["source"] == renders["source"] == {"kind": "user_statement", "speaker": "user"}
-    assert Distill().save(page, notes)["idempotent_replay"]
+    assert Distill().save(page, notes, allowed_owners=owners)["idempotent_replay"]
     assert Distill().open(batch_id=page["batch_id"])["status"] == "completed"
     assert list_projects() == ["billing", "studio"]
     render, = read_project("studio", topic=["Rendering", "Review"])["memories"]

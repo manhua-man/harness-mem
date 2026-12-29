@@ -1,6 +1,8 @@
 """Exercise native archive discovery, content and byte identity separately."""
 
 import asyncio
+from contextlib import closing
+import sqlite3
 import hashlib
 import json
 from pathlib import Path
@@ -32,7 +34,11 @@ def test_zstd_inventory_and_distill_read_without_materializing(tmp_path, monkeyp
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     root = tmp_path / "archived_sessions"
     root.mkdir()
-    path = root / "rollout-original.jsonl.zst"
+    path = root / "rollout-unique-id.jsonl.zst"
+    with closing(sqlite3.connect(tmp_path / "state_5.sqlite")) as db, db:
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY,archived INTEGER,is_pinned INTEGER,rollout_path TEXT)")
+        db.execute("CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id,status)")
+        db.execute("INSERT INTO threads VALUES ('unique-id',1,0,?)", (str(path),))
     data = b"".join(_frames(tmp_path))
     path.write_bytes(data)
     (root / "rollout-ignore.jsonl.zst.bak").write_bytes(data)

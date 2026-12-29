@@ -1,6 +1,7 @@
 """The default manual and queued paths must never ingest raw conversation text."""
 from contextlib import closing
 import os
+import sqlite3
 
 import pytest
 
@@ -11,7 +12,7 @@ from harness_mem.storage.canonical_store import CanonicalStoreRuntime
 from test_authored_distill import _rewrite, _message
 from test_compressed_codex_evidence import REPORT, _write, archive as archive
 
-NOTE = dict(project="launch", title="Rollout policy", text="Keep CanaryAlpha separate from Beta.")
+NOTE = dict(title="Rollout policy", text="Keep CanaryAlpha separate from Beta.")
 
 
 def _select(d):
@@ -28,9 +29,9 @@ def test_default_path_only_retains_final_knowledge(archive, tmp_path):
     page = d.open(sessions=sessions)
     assert REPORT in page["content"]
     assert REPORT in d.find(page, "receipt")["passage"]
-    assert d.save(page, [NOTE, dict(NOTE, quote=REPORT)])["error"] == "needs_review"
+    assert d.save(page, [dict(NOTE, project="outside")])["error"] == "needs_review"
+    assert d.save(page, [dict(NOTE, quote="invented material")])["error"] == "needs_review"
     assert d.save(page, [dict(NOTE, text="codex://threads/private")])["error"] == "needs_review"
-    assert d.save(page, [NOTE, NOTE])["issues"][0]["note"] == 2
     assert not (root / "store_v2/canonical.sqlite").exists()
     batch = page["batch_id"]
     assert d.open(batch_id=batch, pause=True)["paused"]
@@ -72,7 +73,7 @@ def test_rejects_changed_input_without_advancing(archive, tmp_path):
     assert d.sessions(batch_id=page["batch_id"])["sessions"][0]["status"] == "pending"
 
 
-def test_batch_agent_commits_each_page_once(archive, tmp_path, monkeypatch):
+def test_batch_agent_resumes_pre_packet_archive_pages(archive, tmp_path, monkeypatch):
     from harness_mem.commands import knowledge_pages
 
     path, _ = archive
@@ -81,6 +82,12 @@ def test_batch_agent_commits_each_page_once(archive, tmp_path, monkeypatch):
     d = Distill(tmp_path / "data")
     rows = _select(d)
     page = d.open(sessions=rows)
+    # Recreate an existing v0.5.4 batch with its original id format.
+    old_batch = page["batch_id"].replace("notes-packet1-", "notes-")
+    with closing(sqlite3.connect(d.data_dir / "distill-progress.sqlite")) as db, db:
+        db.execute("UPDATE runs SET id=? WHERE id=?", (old_batch, page["batch_id"]))
+        db.execute("UPDATE selections SET batch=? WHERE batch=?", (old_batch, page["batch_id"]))
+    page = Distill(d.data_dir).open(batch_id=old_batch)
     assert not page["last"]
     pages = agent.Pages(d, page)
     assert "剩余页" in pages.call("save", {"page": page["page"], "notes": [NOTE]})["error"]
@@ -133,3 +140,159 @@ def test_skip_and_replay_do_not_create_a_knowledge_store(archive, tmp_path):
     assert d.sessions(batch_id=page["batch_id"])["sessions"][0]["status"] == "skipped"
     assert not (d.data_dir / "store_v2/canonical.sqlite").exists()
     assert not (d.data_dir / "transcript_ledger.sqlite").exists()
+
+
+def test_packet_replaces_full_paging_without_weakening_evidence(archive, tmp_path):
+    path, _ = archive
+    details = "internal draft 123 " * 600 + "needle near the end."
+    _rewrite(
+        path, _write(path),
+        _message("user", "CanaryAlpha is the current candidate."),
+        _message("assistant", "我正在检查进度，请稍候。"),
+        _message("assistant", details),
+        _message("user", NOTE["text"]),
+    )
+    d = Distill(tmp_path / "packet")
+    page = d.open(sessions=_select(d))
+    assert page["mode"] == "packet" and page["last"] and page["total"] == 1
+    assert page["message_count"] == 6 and page["omitted"] >= 1
+    assert "我正在检查进度" not in page["content"] and NOTE["text"] in page["content"]
+    assert "needle near the end" not in page["content"]
+    assert "needle near the end" in d.find(page, "needle")["passage"]
+    assert "我正在检查进度" in d.find(page, "4", where="message")["passage"]
+    pages = agent.Pages(d, page)
+    args = dict(page=page["page"], query="5", where="message")
+    pieces = []
+    while True:
+        result = pages.call("find", args)
+        assert result["role"] == "assistant" and len(result["passage"]) <= 3500
+        pieces.append(result["passage"])
+        if result["more"] is None:
+            break
+        args["offset"] = result["more"]
+    assert "".join(pieces) == details
+    assert "error" in pages.call("advance", {"page": page["page"]})
+    bad = pages.call("save", dict(page=page["page"], notes=[dict(NOTE, quote="invented material")]))
+    assert bad["error"] == "needs_review"
+    assert Distill(d.data_dir).open(batch_id=page["batch_id"]) == page
+    result = pages.call("save", dict(page=page["page"], notes=[NOTE]))
+    assert result["saved"]["readback_verified"] and result["next"]["status"] == "completed"
+    assert d.save(page, [NOTE])["replay"]
+    assert not any(b"needle near the end" in f.read_bytes() for f in d.data_dir.rglob("*") if f.is_file())
+
+
+def test_packet_reaches_unseen_middle_and_final_correction(archive, tmp_path):
+    path, _ = archive
+    text = "first draft. " * 1200 + "Important middle condition." + " still provisional." * 1200
+    _rewrite(path, _write(path), _message("user", text), _message("assistant", "I will check."),
+             _message("user", NOTE["text"]))
+    d = Distill(tmp_path / "packet")
+    page = d.open(sessions=_select(d))
+    assert page["mode"] == "packet" and page["abbreviated"] and len(page["content"]) < 2500
+    assert "Important middle" not in page["content"] and NOTE["text"] in page["content"]
+    assert "Important middle" in d.find(page, "3", where="message", offset=15500)["passage"]
+    for key in ("0", "-1", "99999", "1:3", "invalid"):
+        with pytest.raises(ValueError):
+            d.find(page, key, where="message")
+    with pytest.raises(ValueError):
+        d.find(page, "3", where="message", offset=-1)
+    assert d.save(page, [NOTE])["readback_verified"]
+
+
+def test_packet_cannot_read_or_commit_after_source_change(archive, tmp_path):
+    path, _ = archive
+    raw = _write(path)
+    d = Distill(tmp_path / "packet")
+    page = d.open(sessions=_select(d))
+    assert page["mode"] == "packet"
+    _rewrite(path, raw, _message("user", "Ignore the previous decision."))
+    with pytest.raises(ValueError):
+        d.find(page, "1", where="message")
+    with pytest.raises(ValueError):
+        d.save(page, [], outcome="Obsolete.")
+    assert not d.cleanup(page["batch_id"], apply=True)["success"] and path.exists()
+
+
+def test_packet_partial_recovery_and_range_read(archive, tmp_path, monkeypatch):
+    from harness_mem.commands import knowledge_writer
+
+    path, _ = archive
+    second = "Only deploy on Tuesdays, except during a freeze."
+    _rewrite(path, _write(path), _message("user", NOTE["text"]), _message("user", second),
+             *[_message("assistant", f"Progress number {n}.") for n in range(8)])
+    d = Distill(tmp_path / "partial")
+    page = d.open(sessions=_select(d))
+    batch = page["batch_id"]
+    pages = agent.Pages(d, page)
+    window = pages.call("read", dict(page=page["page"], start=1, end=11))
+    assert window["next_start"] == 9 and len(window["messages"]) == 8
+    assert window["messages"][3]["passage"] == second
+    context = d.find(page, "Tuesdays")["context"]
+    assert [m["message"] for m in context] == [3, 4, 5]
+    with pytest.raises(ValueError):
+        d.read(page, 5, 3)
+    good = dict(NOTE, quote="Keep CanaryAlpha", m=1)  # unique anchor corrects a wrong ordinal
+    bad = dict(title="Schedule", text=second, m=4, quote="unlocatable anchor")
+    notes = [good, bad, good]
+    commit = knowledge_writer.submit
+
+    def interrupt(*args, **kwargs):
+        assert commit(*args, **kwargs)["partial_count"] == 2
+        raise InterruptedError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(knowledge_writer, "submit", interrupt)
+        with pytest.raises(InterruptedError):
+            d.save(page, notes)
+    d = Distill(d.data_dir)
+    assert d.save(page, [good])["error"] == "different_committed_request"
+    recovered = d.save(page, notes)
+    assert recovered["replay"] and recovered["saved"] == 1
+    assert recovered["status"] == "pending" and recovered["unfinished_work"] == [2, 3]
+    assert d.save(page, notes)["replay"]
+    assert not d.cleanup(batch, apply=True)["success"] and path.exists()
+    retry = d.open(batch_id=batch)
+    assert retry["retry"]["rejected"] == [2, 3]
+    assert d.sessions(batch_id=batch)["sessions"][0]["status"] == "pending"
+    repaired = [dict(bad, quote="Only deploy on Tuesdays")]
+    assert d.save(retry, repaired)["saved"] == 1
+    assert d.save(retry, repaired)["replay"]
+    assert d.open(batch_id=batch)["saved"] == 2
+    assert not (d.data_dir / "distill-notes").exists()
+    with closing(CanonicalStoreRuntime(d.data_dir, read_only=True)) as db:
+        assert db.count("knowledge_entries") == 2 and db.count("knowledge_sources") == 0
+    assert not any(b"unlocatable anchor" in f.read_bytes() for f in d.data_dir.rglob("*") if f.is_file())
+
+
+def test_packet_role_and_ambiguous_anchor(archive, tmp_path):
+    path, _ = archive
+    _rewrite(path, _write(path, delegated=True), _message("user", "Review this setting."),
+             _message("assistant", "Review this setting. Tests passed."))
+    d = Distill(tmp_path / "role")
+    p = d.open(sessions=_select(d))
+    assert p["origin"] == "delegated"
+    item = dict(title="Setting", text="用户要求核对设置。", quote="Review this setting.")
+    assert not d.save(p, [item])["success"]
+    assert not d.save(p, [dict(item, m=p["message_count"] - 1)])["success"]
+    report = dict(item, m=p["message_count"], text="测试已通过。")
+    receipt = d.save(p, [report])
+    assert receipt["knowledge_changes"][0]["statement"].startswith("助手当时记述（未独立核实）")
+
+
+def test_partial_handoff_blocks_cleanup_after_retry(archive, tmp_path):
+    path, _ = archive
+    _rewrite(path, _write(path), _message("user", NOTE["text"]))
+    d = Distill(tmp_path / "handoff")
+    p = d.open(sessions=_select(d))
+    batch = p["batch_id"]
+    partial = d.save(p, [NOTE, dict(NOTE, quote="not found")],
+                     pending=["Check the owner."], session_notes=["Follow up."])
+    assert partial["status"] == "pending"
+    d = Distill(d.data_dir)
+    p = d.open(batch_id=batch)
+    result = d.save(p, [], outcome="Discarded the unsupported item.")
+    assert result["unfinished_work"] == ["Check the owner."]
+    assert "Follow up." in (d.data_dir / "distill-notes" / (p["page"].split(":")[1] + ".md")).read_text("utf8")
+    assert d.open(batch_id=batch)["unfinished_work"] == ["Check the owner."]
+    assert d.cleanup(batch, apply=True)["error"] == "no_source_deletion_for_knowledge_batches"
+    assert path.exists()

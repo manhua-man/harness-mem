@@ -184,6 +184,18 @@ def _schema(db: sqlite3.Connection) -> tuple[list[tuple], dict[str, set[str]], d
         "messages": {"id", "session_id", "role", "active"},
         "session_turn_leases": {"conversation_id"}, "compression_locks": {"session_id"},
     }
+    verified_layout = False
+    # Hermes 0.18 and 0.19 use schema 17/22 without a turn lease table.
+    # Only accept these two fully verified DDL layouts when leases are absent.
+    if "session_turn_leases" not in tables and "schema_version" in tables:
+        layout = sha256(json.dumps([dict(zip(("type", "name", "tbl_name", "sql"), row))
+                                    for row in objects], sort_keys=True).encode()).hexdigest()
+        if layout in {
+            "03e61b4fd22d23df6cd077645da99a8acfc38b63856406ad4bb23de95050dd05",
+            "6d510668b5457291f40b28f9f47aacfd0798974e47aec2ad3402cab47d27fcd7",
+        }:
+            verified_layout = True
+            del required["session_turn_leases"]
     if any(not columns <= tables.get(table, set()) for table, columns in required.items()):
         raise HermesCleanupBlocked("hermes_cleanup_schema_unsupported")
     for table, column in (("sessions", "id"), ("messages", "id")):
@@ -211,6 +223,8 @@ def _schema(db: sqlite3.Connection) -> tuple[list[tuple], dict[str, set[str]], d
             if tokens == _DISPLAY_DELETE or name in {f"{fts_table}_delete" for fts_table in fts}:
                 continue
             header = re.split(r"\bbegin\b", sql.lower(), maxsplit=1)[0]
+            if verified_layout and name in {f"{fts_table}_update" for fts_table in fts}:
+                continue
             if re.search(r"\b(?:before|after)\s+insert\s+on\b", header):
                 continue
             update = re.search(r"\b(?:before|after)\s+update\s+of\s+([a-z_,\s]+?)\s+on\b", header)

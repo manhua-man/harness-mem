@@ -1,4 +1,4 @@
-"""Read and check one native revision in memory. Commit only after its final page."""
+"""Read and check one native revision in memory. New archive batches use an ephemeral review packet."""
 from __future__ import annotations
 
 from hashlib import sha256
@@ -6,7 +6,7 @@ import json
 import uuid
 
 from harness_mem.adapters.source_inspection import normalized_root
-from harness_mem.commands import knowledge_writer
+from harness_mem.commands import knowledge_packet, knowledge_writer
 from harness_mem.commands.knowledge_progress import (
     PREFIX, check, digest, locator, members, note_path, old_members, paused, progress, scope,
 )
@@ -15,6 +15,8 @@ from harness_mem.commands.note_source import ReviewNeeded
 from harness_mem.commands.session_inventory import collect_session_inventory, resolve_session_scope, session_reference
 
 PAGE_CHARS = 24000
+# A batch keeps its original reading contract across upgrades and restarts.
+_PACKET = PREFIX + "packet1-"
 _CHANGED = "source revision changed, unavailable, or outside project"
 _KEYS = ("client", "session_id", "source_id", "source_revision")
 
@@ -33,6 +35,9 @@ def _selection(root, sessions, project_root, archived):
     inventory = collect_session_inventory(
         root, project_root=workspace, project_name=name, clients=sorted({s["client"] for s in sessions}),
         selected_sessions=sessions, archived_only=archived)
+    if archived and any(issue.get("client") == "codex" and issue.get("reason") == "source_scan_failed"
+                        for issue in inventory.issues):
+        raise ReviewNeeded("无法核对 state_5.sqlite 归档索引，请修复后继续原批次。")
     verified = []
     for item in sessions:
         matches = [row for row in inventory.rows if row["origin"] == "native"
@@ -63,6 +68,9 @@ def _register(root, db, batch, selection, archived):
                                         "reference_id", "metadata_reference_id") if k in row}
         db.execute("INSERT OR IGNORE INTO work(job,project,pending) VALUES(?,?,?)",
                    (job, owner, json.dumps(selector)))
+        if archived and db.execute("SELECT changes()").fetchone()[0]:
+            from harness_mem.commands.archive_cleanup import bind
+            bind(db, native, job)
         current = db.execute("SELECT pending FROM work WHERE job=?", (job,)).fetchone()[0]
         if current and row.get("job_id") and row["processing"] == "completed":
             from harness_mem.commands.knowledge_legacy import completed
@@ -99,17 +107,30 @@ def _blocked(root, review):
 
 def _display(root, batch, row, review, *, enrich=True):
     native = review.native
-    body = native.text
-    if native.client == "cursor" and native.captured_bytes:
-        body = native.captured_bytes.decode("utf-8")
     pos = row["pos"]
-    text = body[pos:pos + PAGE_CHARS]
-    total = max(1, (len(body) + PAGE_CHARS - 1) // PAGE_CHARS)
-    stamp = digest([batch, json.loads(row["pending"])["metadata_reference_id"], text])
-    token = f"{batch}:{row['job']}:{pos}:{stamp}"
-    packet = dict(success=True, batch_id=batch, page=token, project=row["project"], session=native.session_id,
-                  content=text, text=text, offset=pos, total_chars=len(body), last=pos + len(text) >= len(body),
-                  number=pos // PAGE_CHARS + 1, total=total, reading_notes=json.loads(row["hints"]))
+    ref = json.loads(row["pending"])["metadata_reference_id"]
+    packet = dict(success=True, batch_id=batch, project=row["project"], session=native.session_id,
+                  reading_notes=json.loads(row["hints"]))
+    if batch.startswith(_PACKET) and native.readability == "readable":
+        view = knowledge_packet.build(review)
+        packet["origin"] = (native.codex_session_origin or {}).get("kind", "unknown")
+        if row["receipt"]:
+            partial = json.loads(row["receipt"])
+            view["retry"] = dict(rejected=partial["rejected"], saved=row["saved"], attempt=partial["attempt"])
+        text = view["content"]
+        stamp = digest([batch, ref, view])
+        packet.update(view, mode="packet", text=text, last=True, number=1, total=1,
+                      total_chars=len(text), offset=0)
+    else:
+        body = native.text
+        if native.client == "cursor" and native.captured_bytes:
+            body = native.captured_bytes.decode("utf-8")
+        text = body[pos:pos + PAGE_CHARS]
+        total = max(1, (len(body) + PAGE_CHARS - 1) // PAGE_CHARS)
+        stamp = digest([batch, ref, text])
+        packet.update(content=text, text=text, offset=pos, total_chars=len(body),
+                      last=pos + len(text) >= len(body), number=pos // PAGE_CHARS + 1, total=total)
+    packet["page"] = f"{batch}:{row['job']}:{pos}:{stamp}"
     if enrich and (not pos or packet["last"]):
         try:
             packet["related"] = knowledge_writer.related(root, row["project"], native.text, automatic=True)["matches"]
@@ -146,7 +167,8 @@ def handoff(root, job, *, outcome, pending, conflicts, session_notes, saved):
     return result
 
 
-def _finish(root, db, row, token, request, review, notes, *, outcome, pending, conflicts, session_notes, decisions):
+def _finish(root, db, row, token, request, review, notes, *, outcome, pending, conflicts,
+            session_notes, decisions, allowed_owners=()):
     if decisions is not None:
         raise ReviewNeeded("decisions 仅用于接续旧版提名。")
     if not all(isinstance(items, list) for items in (notes, pending, conflicts, session_notes)):
@@ -159,18 +181,44 @@ def _finish(root, db, row, token, request, review, notes, *, outcome, pending, c
     for group in (pending, conflicts, session_notes):
         for value in group:
             knowledge_writer._clean(value, "handoff", sid)
-    result = knowledge_writer.submit(root, row["project"], notes, transaction_id=row["job"],
-                                     request_digest=request, session_id=sid, validate=review.validate)
+    packet = token.startswith(_PACKET)
+    prior = json.loads(row["receipt"]) if row["receipt"] else {}
+    attempt = prior.get("attempt", 0)
+    previous = prior.get("bindings", [])
+    # Explicit handoffs must survive a partial retry. They never enter the knowledge store.
+    if prior:
+        pending = list(dict.fromkeys(prior.get("pending", []) + pending))
+        conflicts = list(dict.fromkeys(prior.get("conflicts", []) + conflicts))
+        session_notes = list(dict.fromkeys(prior.get("session_notes", []) + session_notes))
+    if previous and not knowledge_writer.verify(root, previous):
+        raise ReviewNeeded("上次已写入的知识无法核实，保留原件。")
+    key = row["job"] if not attempt else f"{row['job']}:{attempt}"
+    result = knowledge_writer.submit(root, row["project"], notes, transaction_id=key, packet=packet,
+                                     request_digest=request, session_id=sid, allowed_owners=allowed_owners,
+                                     validate=review.validate_packet if packet else review.validate)
     if not result.get("success"):
         return result
-    extra = handoff(root, row["job"], outcome=outcome, pending=pending, conflicts=conflicts,
-                    session_notes=session_notes, saved=result["saved"])
-    state = "completed" if notes else "skipped"
-    proof = dict(job=row["job"], state=state, bindings=result.pop("bindings"),
-                 pending=len(pending), conflicts=len(conflicts),
+    bindings = result.pop("bindings")
+    saved = row["saved"] + result["saved"]
+    if result.get("issues"):
+        # Only keep identifiers and ordinals. Reopening always rechecks the source revision.
+        rejected = [issue["note"] for issue in result["issues"]]
+        partial = dict(attempt=attempt + 1, bindings=previous + bindings, last=bindings, rejected=rejected,
+                       pending=pending, conflicts=conflicts, session_notes=session_notes)
+        db.execute("UPDATE work SET token=?, request=?, receipt=?, saved=? WHERE job=?",
+                   (digest(token), request, json.dumps(partial), saved, row["job"]))
+        return dict(result, status="pending", organization_status="partial", batch_id=token.split(":")[0],
+                    replay=result["idempotent_replay"], unfinished_work=rejected)
+    extra = handoff(root, row["job"], outcome=outcome if not packet or session_notes or pending or conflicts else None,
+                    pending=pending, conflicts=conflicts, session_notes=session_notes, saved=saved)
+    state = "completed" if bindings or previous else "skipped"
+    proof = dict(job=row["job"], state=state, bindings=previous + bindings, explicit_notes=bool(session_notes),
+                 skip_verified=packet and state == "skipped" and not extra["note"], pending=len(pending), conflicts=len(conflicts),
                  note=sha256(note_path(root, row["job"]).read_bytes()).hexdigest() if extra["note"] else None)
+    if previous:
+        proof["last"] = bindings
     db.execute("""UPDATE work SET pending=NULL, hints='[]', state=?, token=?, request=?, receipt=?, saved=?
-                  WHERE job=?""", (state, digest(token), request, json.dumps(proof), result["saved"], row["job"]))
+                  WHERE job=?""", (state, digest(token), request, json.dumps(proof), saved, row["job"]))
     return dict(result, **extra, status=state, batch_id=token.split(":")[0], replay=result["idempotent_replay"])
 
 
@@ -206,7 +254,7 @@ def open_batch(agent, sessions, batch, project_root, archived_only, pause, resum
     root = agent.data_dir
     with progress(root) as db:
         if sessions:
-            batch = PREFIX + uuid.uuid4().hex
+            batch = (_PACKET if archived_only else PREFIX) + uuid.uuid4().hex
             _register(root, db, batch, _selection(root, sessions, project_root, archived_only), archived_only)
         elif not db.execute("SELECT 1 FROM runs WHERE id=?", (batch,)).fetchone():
             _upgrade(root, db, batch, project_root)
@@ -241,7 +289,7 @@ def open_batch(agent, sessions, batch, project_root, archived_only, pause, resum
         return _summary(root, batch, members(db, batch))
 
 
-def action(agent, token, *, advance=False, note=None, query=None, where="conversation", offset=0, **submission):
+def action(agent, token, *, advance=False, note=None, query=None, where="conversation", offset=0, interval=None, **submission):
     batch, job, pos, _ = token.split(":")
     root = agent.data_dir
     with progress(root) as db:
@@ -260,11 +308,11 @@ def action(agent, token, *, advance=False, note=None, query=None, where="convers
                 raise ValueError("stale page")
             if query is not None and where == "knowledge":
                 return dict(success=True, **knowledge_writer.related(root, row["project"], query, offset=offset))
-            if advance or query is not None or row["request"] != request:
+            if advance or interval is not None or query is not None or row["request"] != request:
                 raise ValueError("stale page，新的内容与上次提交不同")
             receipt = json.loads(row["receipt"])
             summary = _summary(root, batch, [row])
-            proof = receipt["bindings"]
+            proof = receipt.get("last", receipt["bindings"])
             result = knowledge_writer.replay(root, proof)
             if not result["success"]:
                 return result
@@ -279,11 +327,29 @@ def action(agent, token, *, advance=False, note=None, query=None, where="convers
             raise ValueError("batch paused")
         page = _display(root, batch, row, review, enrich=False)
         if page["page"] != token:
+            if (row["receipt"] and not advance and interval is None and query is None
+                    and row["token"] == digest(token) and row["request"] == request):
+                partial = json.loads(row["receipt"])
+                result = knowledge_writer.replay(root, partial["last"])
+                if result["success"]:
+                    result.update(status="pending", organization_status="partial", batch_id=batch, replay=True,
+                                  issues=[dict(note=i, reason="请重新核对未提交条目。") for i in partial["rejected"]],
+                                  partial_count=len(partial["rejected"]), unfinished_work=partial["rejected"])
+                return result
             raise ValueError(_CHANGED)
+        if interval is not None:
+            if page.get("mode") != "packet":
+                raise ValueError("连续回读仅支持 Packet 批次。")
+            return knowledge_packet.window(review, *interval)
         if query is not None:
             if where == "knowledge":
                 return dict(success=True, **knowledge_writer.related(root, row["project"], query, offset=offset))
-            return review.find(query, where=where, offset=offset)
+            if where == "message" and page.get("mode") == "packet":
+                return knowledge_packet.read(review, query, offset)
+            found = review.find(query, where=where, offset=offset)
+            if where == "conversation" and page.get("mode") == "packet":
+                found["context"] = knowledge_packet.context(review, query, offset)
+            return found
         if advance:
             if page["last"]:
                 raise ValueError("已到最后一页，请直接保存。")

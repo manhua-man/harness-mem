@@ -383,7 +383,7 @@ def inspect_native_source(
         capture_config=config,
         native_input_digest=exported.get("native_input_digest") if readable else None,
         codex_session_origin=exported.get("codex_session_origin") if client == "codex" else None,
-        archive_state=exported.get("archive_state") if client == "cursor" else None,
+        archive_state=exported.get("archive_state") if client in {"cursor", "hermes", "opencode"} else None,
         cursor_cleanup_primary_sha256=exported.get("cursor_cleanup_primary_sha256") if client == "cursor" else None,
         cursor_cleanup_search_sha256=exported.get("cursor_cleanup_search_sha256") if client == "cursor" else None,
         hermes_cleanup_sha256=exported.get("hermes_cleanup_sha256") if client == "hermes" else None,

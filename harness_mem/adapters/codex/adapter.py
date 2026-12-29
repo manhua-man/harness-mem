@@ -70,10 +70,12 @@ class CodexAdapter:
         self.scope = scope
 
     def list_session_metadata(
-        self, *, min_size_kb: int = 0, limit: int | None = None,
+        self, *, archived_only: bool = False, min_size_kb: int = 0, limit: int | None = None,
         issues: list[Issue] | None = None,
     ) -> list[SessionRecord]:
         """Discover both native rollout roots without rendering conversations."""
+        from harness_mem.adapters.archives import codex_archives
+        approved = codex_archives(self) if archived_only else None
         records: dict[str, SessionRecord] = {}
         for source_kind, root in (
             ("codex-current", self.sessions_dir), ("codex-archive", self.archive_dir),
@@ -86,12 +88,16 @@ class CodexAdapter:
                     message=f"Codex transcript path is not a directory: {root}", path=root,
                 )
                 continue
-            for path in rollout_files(root, recursive=True):
+            if archived_only and source_kind != "codex-archive":
+                continue
+            for path in (approved if archived_only else rollout_files(root, recursive=True)):
                 try:
                     if not path.is_file() or path.stat().st_size / 1024 < min_size_kb:
                         continue
                     roots, header = read_jsonl_metadata(path, client="codex")
                     session_id = str(header.get("id") or rollout_stem(path).removeprefix("rollout-"))
+                    if archived_only and header.get("id") != approved[path]:
+                        continue
                     record = metadata_record(
                         path, session_id, project_roots=roots, source_kind=source_kind,
                         metadata_paths=[path],

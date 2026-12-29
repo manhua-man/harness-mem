@@ -16,7 +16,7 @@ def connect(root: Path):
     return db
 
 
-def configure(root, data, size, wait, model, effort):
+def configure(root, data, size, wait, model, effort, *, cleanup=False):
     if size <= 0 or wait < 0:
         raise ValueError("size must be positive and wait-seconds nonnegative")
     root.mkdir(parents=True, exist_ok=True)
@@ -32,11 +32,13 @@ def configure(root, data, size, wait, model, effort):
                 batch_id TEXT, usage TEXT, error TEXT);
         """)
         db.execute("BEGIN IMMEDIATE")
+        if "cleanup" not in {column[1] for column in db.execute("PRAGMA table_info(settings)")}:
+            db.execute("ALTER TABLE settings ADD COLUMN cleanup INTEGER NOT NULL DEFAULT 0")
         current = settings(db)
         if current and current["data"] != str(data):
             raise ValueError("use a separate CODEX_HOME for a different memory directory")
-        db.execute("INSERT OR REPLACE INTO settings VALUES(1,1,?,?,?,?,?)",
-                   (str(data), size, wait, model, effort))
+        db.execute("INSERT OR REPLACE INTO settings VALUES(1,1,?,?,?,?,?,?)",
+                   (str(data), size, wait, model, effort, int(cleanup)))
 
 
 def settings(db):
@@ -106,11 +108,18 @@ def dispatch(db, cfg, rows, process):
         receipt["error"] = type(exc).__name__
     done = set(receipt.get("done", []))
     failed = receipt.get("failed", {})
-    error = receipt.get("error") or (None if len(done) == len(rows) else "incomplete")
+    waiting = sum(reason == "awaiting_archive" for reason in failed.values())
+    error = receipt.get("error") or (None if len(done) + waiting == len(rows) else "incomplete")
+    if any(not receipt.get(key, {}).get("success", True) for key in ("cleanup", "recovery")):
+        error = error or "cleanup_requires_review"
     with db:
         for row in rows:
             sid = row["sid"]
             ok = sid in done
+            if failed.get(sid) == "awaiting_archive":
+                db.execute("UPDATE events SET state='waiting_archive',error=NULL WHERE sid=? AND stamp=?",
+                           (sid, row["stamp"]))
+                continue
             # A newer SessionEnd during processing must remain pending.
             db.execute("UPDATE events SET state=?,error=? WHERE sid=? AND stamp=?",
                        ("done" if ok else "failed", None if ok else failed.get(sid, error),

@@ -39,7 +39,7 @@ def test_identical_content_across_scope_and_mtime_requires_real_completion(devic
     assert result["saved"] == 1 and result["readback_verified"]
     assert _rows(d, project)[0]["processing"] == "completed"
     assert d.open(sessions=_rows(d, project))["status"] == "completed"
-    path = Path(os.environ["CODEX_HOME"]) / "sessions/rollout-shared.jsonl"
+    path = Path(os.environ["CODEX_HOME"]) / "archived_sessions/rollout-shared.jsonl"
     os.utime(path, (path.stat().st_mtime + 15,) * 2)
     assert _rows(d)[0]["processing"] == "completed"
     assert d.open(sessions=_rows(d))["status"] == "completed"
@@ -60,8 +60,11 @@ def test_conflicting_values_duplicate_counts_and_replayed_receipts(device, tmp_p
         write(sid, tmp_path / "alpha", note["text"])
     rows = {r["session_id"]: r for r in _rows(d)}
     p = d.open(sessions=[rows["a"]])
-    assert d.save(p, [blue, dict(blue, title="Again")])["issues"][0]["note"] == 2
-    assert d.save(p, [blue])["saved"] == 1
+    partial = d.save(p, [blue, dict(blue, title="Again")])
+    assert partial["issues"][0]["note"] == 2 and partial["saved"] == 1
+    retry = d.open(batch_id=p["batch_id"])
+    assert d.save(retry, [], outcome="Identical duplicate.")["status"] == "completed"
+    assert d.open(batch_id=p["batch_id"])["saved"] == 1
     q = d.open(sessions=[rows["b"]])
     second = d.save(q, [blue])
     assert second["confirmed"] == 1 and second["saved"] == 0
@@ -107,7 +110,7 @@ def test_new_batch_agent_checks_operation_and_limits_its_access(archive):
             assert b"24 passed" not in f.read_bytes()
 
 
-def test_file_negation_and_changed_value_do_not_become_facts(archive):
+def test_file_negation_and_invented_quote_do_not_become_facts(archive):
     path, _ = archive
     original = "Use red as the default dashboard color."
     _rewrite(path, _write(path), _message("user", original))
@@ -117,7 +120,7 @@ def test_file_negation_and_changed_value_do_not_become_facts(archive):
     d = Distill()
     page = d.open(sessions=_rows(d, root), archived_only=True)
     bad = [dict(title="Deployment", text=quote, quote={"file": "policy.txt", "quote": quote}),
-           dict(title="Dashboard", text=original.replace("red", "green"), quote=original)]
+           dict(title="Dashboard", text=original.replace("red", "green"), quote="Use green as the default dashboard color.")]
     result = d.save(page, bad)
     assert result["error"] == "needs_review" and [x["note"] for x in result["issues"]] == [1, 2]
     assert not canonical_store_path(d.data_dir).exists()
@@ -196,7 +199,7 @@ def test_preserve_structured_native_user_roles(tmp_path, monkeypatch, host):
         adapter = OpenCodeAdapter(None, database_path=db)
     original = [p.read_bytes() for p in paths]
     monkeypatch.setattr(session_inventory, "build_inspection_adapter", lambda _: adapter)
-    d = Distill(tmp_path / "data")
+    d = Distill(tmp_path / "data", archived_only=False)
     rows = d.sessions(clients=[client])["sessions"]
     page = d.open(sessions=rows)
     assert d.find(page, rule)["matches"] == [{"user": rule}]

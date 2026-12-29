@@ -63,6 +63,8 @@ def main(argv=None):
     enable = commands.add_parser("enable")
     enable.add_argument("--size", type=int, required=True)
     enable.add_argument("--wait-seconds", type=int, required=True)
+    enable.add_argument("--cleanup", action="store_true",
+                        help="Clean verified local archives after a completed review")
     enable.add_argument("--model")
     enable.add_argument("--effort")
     for name in ("disable", "status", "retry", "hook", "work"):
@@ -73,7 +75,7 @@ def main(argv=None):
     if args.action == "enable":
         from harness_mem.storage.local_memory_backend import resolve_default_data_dir
         data = resolve_default_data_dir().resolve()
-        queue.configure(root, data, args.size, args.wait_seconds, args.model, args.effort)
+        queue.configure(root, data, args.size, args.wait_seconds, args.model, args.effort, cleanup=args.cleanup)
         update_hooks(home, True)
     if not (root / "queue.sqlite").is_file():
         if args.action == "status":
@@ -96,6 +98,9 @@ def main(argv=None):
             event = json.load(sys.stdin)
             if event.get("hook_event_name") != "SessionStart" and not queue.enqueue(db, home, event):
                 return
+        if args.action in ("hook", "retry"):
+            with db:
+                db.execute("UPDATE events SET state='pending' WHERE state='waiting_archive'")
         if args.action == "disable":
             with db:
                 db.execute("UPDATE settings SET enabled=0")

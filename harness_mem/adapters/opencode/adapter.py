@@ -86,14 +86,14 @@ class OpenCodeAdapter:
         self.database_path = database_path or self._find_database()
 
     def list_session_metadata(
-        self, *, min_size_kb: int = 0, limit: int | None = None,
+        self, *, archived_only: bool = False, min_size_kb: int = 0, limit: int | None = None,
         issues: list[Issue] | None = None,
     ) -> list[SessionRecord]:
         """Read session headers; verify duplicate-format bodies on selection."""
         sqlite_sessions = self._list_sqlite_metadata(issues)
         records: dict[str, SessionRecord] = {row["session_id"]: row for row in sqlite_sessions}
         legacy: dict[str, list[Path]] = {}
-        for profile in self._profiles:
+        for profile in (() if archived_only else self._profiles):
             for path in legacy_session_paths(profile / "storage"):
                 legacy.setdefault(path.stem, []).append(path)
         for session_id, paths in legacy.items():
@@ -129,12 +129,15 @@ class OpenCodeAdapter:
             return []
         try:
             with closing(self._connect()) as db:
-                rows = db.execute(
-                    "SELECT id, directory, title, time_created, time_updated "
-                    "FROM session ORDER BY time_updated DESC, id DESC"
-                ).fetchall()
+                columns = {row[1] for row in db.execute("PRAGMA table_info(session)")}
+                fields = ["id", "directory", "title", "time_created", "time_updated"]
+                fields += [key for key in ("time_archived", "time_busy", "time_idle") if key in columns]
+                rows = db.execute("SELECT " + ", ".join(fields) +
+                                  " FROM session ORDER BY time_updated DESC, id DESC").fetchall()
             sessions: list[SessionRecord] = []
-            for session_id, directory, title, created, updated in rows:
+            from harness_mem.adapters.archives import opencode_archive
+            for row in rows:
+                session_id, directory, title, created, updated = row[:5]
                 if not session_id:
                     continue
                 roots = [directory] if isinstance(directory, str) and directory.strip() else []
@@ -143,6 +146,7 @@ class OpenCodeAdapter:
                     # WAL commits can change session rows without touching the DB.
                     metadata_paths=[path, path.with_name(path.name + "-wal")],
                 )
+                record["archive_state"] = opencode_archive(dict(row))
                 record["name"] = str(title or session_id)
                 record["mtime"] = _epoch_millis(updated or created) or record["mtime"]
                 if not roots or not _absolute_workspace(roots[0]):
@@ -233,8 +237,10 @@ class OpenCodeAdapter:
         return exported, kind
 
     def read_session_source(self, session_path: Path, session_id: str) -> dict[str, Any]:
+        from harness_mem.adapters.archives import opencode_archive
         exported, kind = self._read_source_export(session_path, session_id)
         return {
+            "archive_state": opencode_archive(exported.session),
             "raw_bytes": exported.raw_bytes,
             "source_text": exported.source_text,
             "source_uri": _source_uri(session_path, session_id, kind),
@@ -477,7 +483,24 @@ class OpenCodeAdapter:
 def _connect_readonly(path: Path) -> sqlite3.Connection:
     connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     connection.row_factory = sqlite3.Row
-    return connection
+    try:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "session_v2" in tables and "session" not in tables:
+            # These TEMP views adapt the v2 layout only on this read-only connection.
+            connection.executescript("""
+                CREATE TEMP VIEW session AS SELECT * FROM main.session_v2;
+                CREATE TEMP VIEW message AS
+                    SELECT id, session_id, time_created, json_set(data, '$.role', type) AS data
+                    FROM main.session_message;
+                CREATE TEMP VIEW part AS
+                    SELECT message_id || '-' || ordinal AS id, session_id, message_id,
+                           json_set(data, '$.type', type) AS data FROM main.session_part;
+                PRAGMA query_only=ON;
+            """)
+        return connection
+    except BaseException:
+        connection.close()
+        raise
 
 
 def _export_session(db: sqlite3.Connection, session_id: str) -> _SessionExport:

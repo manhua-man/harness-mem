@@ -68,7 +68,7 @@ class CursorAdapter:
         return [root for root in roots if Path(root).is_absolute()]
 
     def list_session_metadata(
-        self, *, min_size_kb: int = 0, limit: int | None = None,
+        self, *, archived_only: bool = False, min_size_kb: int = 0, limit: int | None = None,
         issues: list[Issue] | None = None,
     ) -> list[SessionRecord]:
         """List native identities/owners without matching or rendering bodies."""
@@ -76,7 +76,7 @@ class CursorAdapter:
         self._sqlite_metadata = {}
         self._jsonl_metadata = {}
         sessions: list[SessionRecord] = []
-        if self._read_jsonl:
+        if self._read_jsonl and not archived_only:
             if not self.projects_dir.exists():
                 self._append_issue(
                     issues, level="warning", code="projects_dir_missing",

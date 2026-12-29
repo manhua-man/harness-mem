@@ -364,7 +364,7 @@ def _absence_verified(plan: CursorCleanupPlan) -> bool:
         return primary_absent(db, plan)
 
 
-def apply_cursor_cleanup(plan: CursorCleanupPlan, *, data_dir: Path, receipt_id: str) -> dict:
+def apply_cursor_cleanup(plan: CursorCleanupPlan, *, data_dir: Path, receipt_id: str, recovery=None) -> dict:
     """Delete an exact set of rows under one SQLite transaction and reopen it."""
     if plan.retained or not plan.supported or not plan.keys or plan.database is None:
         return {"status": "retained", "reason_codes": list(plan.reason_codes or ("cursor_cleanup_invalid_plan",))}
@@ -377,6 +377,8 @@ def apply_cursor_cleanup(plan: CursorCleanupPlan, *, data_dir: Path, receipt_id:
         _verify_no_companions(plan)
         with closing(sqlite3.connect(plan.database.as_uri() + "?mode=rw", uri=True, timeout=0.1)) as db:
             db.execute("PRAGMA foreign_keys=ON")
+            if recovery:
+                recovery.attach(db)
             db.execute("BEGIN IMMEDIATE")
             if _verified_rows(db, plan) != (plan.workspace_id, plan.keys):
                 raise CursorCleanupBlocked("cursor_cleanup_source_changed")
@@ -384,19 +386,31 @@ def apply_cursor_cleanup(plan: CursorCleanupPlan, *, data_dir: Path, receipt_id:
                 raise CursorCleanupBlocked("cursor_cleanup_primary_witness_changed_or_missing")
             target = _backup_path(data_dir, receipt_id)
             target.parent.mkdir(exist_ok=True)
-            with target.open("xb"):
-                pass
-            backup = target
-            # A second read connection sees the locked pre-transaction state.
-            # Calling backup on the writer itself would block on its transaction.
-            with _read_db(plan.database) as source, closing(sqlite3.connect(backup)) as copy:
-                source.backup(copy, pages=256, progress=_backup_progress)
-                if _verified_rows(copy, plan) != (plan.workspace_id, plan.keys):
+            if recovery and target.exists():
+                # An interrupted write can leave its verified preimage in place.
+                # Never overwrite it or use it as the source of a whole-store restore.
+                if target.is_symlink() or target.resolve() != target:
                     raise CursorCleanupBlocked("cursor_cleanup_backup_unverified")
+                with _read_db(target) as saved:
+                    if (saved.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                            or not plan.primary_sha256 or primary_witness(saved, plan) != plan.primary_sha256):
+                        raise CursorCleanupBlocked("cursor_cleanup_backup_unverified")
+            else:
+                with target.open("xb"):
+                    pass
+                backup = target
+                # A second read connection sees the locked pre-transaction state.
+                # Calling backup on the writer itself would block on its transaction.
+                with _read_db(plan.database) as source, closing(sqlite3.connect(backup)) as copy:
+                    source.backup(copy, pages=256, progress=_backup_progress)
+                    if _verified_rows(copy, plan) != (plan.workspace_id, plan.keys):
+                        raise CursorCleanupBlocked("cursor_cleanup_backup_unverified")
             _verify_no_companions(plan)
             if plan.database.resolve() != plan.database or _verified_rows(db, plan) != (plan.workspace_id, plan.keys):
                 raise CursorCleanupBlocked("cursor_cleanup_source_changed")
             delete_primary_rows(db, plan)
+            if recovery:
+                recovery.mark(db)
             db.commit()
             committed = True
         verified = _absence_verified(plan)

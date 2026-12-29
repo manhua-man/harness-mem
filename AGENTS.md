@@ -9,7 +9,7 @@ harness-mem 给宿主 Agent 提供两项本地能力。项目版本与构建依�
 
 ## 运行时归属
 
-- [会话适配](harness_mem/adapters) 读取宿主原生会话。[知识分页](harness_mem/commands/knowledge_pages.py) 负责整场阅读与临时核对。[提交](harness_mem/commands/knowledge_writer.py) 比较已有知识并验证检索结果，[进度](harness_mem/commands/knowledge_progress.py) 记录批次范围与完成凭据。[批量入口](harness_mem/batch/agent.py) 和手工整理共用 Distill。[旧批次](harness_mem/commands/knowledge_legacy.py) 仅接续已存在的任务。测试必须从正式 Distill 进入，历史夹具可以预置旧格式。
+- [会话适配](harness_mem/adapters) 读取宿主原生会话。[批次](harness_mem/commands/knowledge_pages.py) 负责版本核对和旧分页接续，[临时整理包](harness_mem/commands/knowledge_packet.py) 提取候选并支持按发言编号回读。[提交](harness_mem/commands/knowledge_writer.py) 比较已有知识并从数据库核实写入结果，[进度](harness_mem/commands/knowledge_progress.py) 记录批次范围与完成凭据。[批量入口](harness_mem/batch/agent.py) 和手工整理共用 Distill。[旧批次](harness_mem/commands/knowledge_legacy.py) 仅接续已存在的任务。测试必须从正式 Distill 进入，历史夹具可以预置旧格式。
 - 知识检索和通读只读访问当前知识。来源回读仅适用于旧库。[检索排序](harness_mem/read_knowledge.py) 负责匹配与去重。验收时指定隔离的宿主和存储目录，避免触碰真实数据。
 - [原生扩展](code/crates/harness_mem_core_rs) 由 Maturin 构建。后台执行、历史维护和宿主 Hook 另有内部代码。上述两份 Skill 直接使用本地运行时。
 

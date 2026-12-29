@@ -122,9 +122,12 @@ def test_readback_failure_then_same_request_replays_actual_counts(root, monkeypa
     def validate(item, owner):
         return dict(source={"speaker": "user"}, text=item["text"])
 
+    def unavailable(*args, **kwargs):
+        raise OSError("read-only store unavailable after commit")
+
     note = dict(BLUE, quote="discardable quote")
     with monkeypatch.context() as patch:
-        patch.setattr(writer.search, "search", lambda **kw: dict(status="unavailable"))
+        patch.setattr(writer, "_readback", unavailable)
         assert _submit(root, note, validate=validate, digest="same")["error"] == "knowledge_readback_failed"
     assert _submit(root, RED, digest="same")["error"] == "different_committed_request"
     assert _submit(root, note, digest="different")["error"] == "different_committed_request"

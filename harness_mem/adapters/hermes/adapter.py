@@ -85,12 +85,12 @@ class HermesAdapter:
         )
 
     def list_session_metadata(
-        self, *, min_size_kb: int = 0, limit: int | None = None,
+        self, *, archived_only: bool = False, min_size_kb: int = 0, limit: int | None = None,
         issues: list[Issue] | None = None,
     ) -> list[SessionRecord]:
         """Discover JSON headers and all SQLite sessions, including archives."""
         records: dict[str, SessionRecord] = {}
-        for sessions_dir in self._metadata_sessions_dirs:
+        for sessions_dir in (() if archived_only else self._metadata_sessions_dirs):
             if not sessions_dir.is_dir():
                 continue
             for path in sessions_dir.glob("session_*.json"):
@@ -417,7 +417,9 @@ class HermesAdapter:
         """Export one selected database session with optional cleanup evidence."""
         if not self._is_state_db(path):
             raise ValueError("Hermes database source is outside the selected profile")
+        from harness_mem.adapters.archives import hermes_archive
         exported = _export_state_db_session(path, session_id, cleanup_evidence=True)
+        exported["archive_state"] = hermes_archive(exported["session"])
         uri = source_uri_from_path(path)
         visible = _state_export_bytes(
             session_id,
@@ -616,6 +618,7 @@ def _state_db_metadata_records(path: Path, *, issues: list[Issue] | None) -> lis
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
             selected = [name for name in (
                 "id", "title", "started_at", "ended_at", "git_repo_root", "cwd",
+                "archived", "end_reason", "pinned", "handoff_state",
             ) if name in columns]
             if "id" not in selected:
                 raise sqlite3.OperationalError("Hermes sessions table has no id")
@@ -632,6 +635,8 @@ def _state_db_metadata_records(path: Path, *, issues: list[Issue] | None) -> lis
                 # Keep the absent WAL dependency too: creation changes the view.
                 metadata_paths=[path, path.with_name(path.name + "-wal")],
             )
+            from harness_mem.adapters.archives import hermes_archive
+            record["archive_state"] = hermes_archive(data)
             record["name"] = str(data.get("title") or session_id)
             record["mtime"] = _epoch_seconds(data.get("ended_at") or data.get("started_at")) or record["mtime"]
             _set_root_status(record)

@@ -17,7 +17,7 @@ from test_compressed_codex_evidence import _pure_entries
 @pytest.fixture
 def device(tmp_path, monkeypatch):
     home = tmp_path / "host"
-    sessions = home / ".codex" / "sessions"
+    sessions = home / ".codex" / "archived_sessions"
     sessions.mkdir(parents=True)
     for key in ("USERPROFILE", "HOME"):
         monkeypatch.setenv(key, str(home))
@@ -26,7 +26,7 @@ def device(tmp_path, monkeypatch):
     monkeypatch.setenv("HARNESS_MEM_DISABLE_EMBEDDINGS", "1")
     state = sessions.parent / "state_5.sqlite"
     with closing(sqlite3.connect(state)) as db, db:
-        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER)")
+        db.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, is_pinned INTEGER, rollout_path TEXT)")
         db.execute("CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT)")
 
     def write(session_id, root, text, *, extra_root=None, file_id=None):
@@ -46,7 +46,7 @@ def device(tmp_path, monkeypatch):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         os.utime(path, (time.time() - 300,) * 2)
         with closing(sqlite3.connect(state)) as db, db:
-            db.execute("INSERT OR REPLACE INTO threads VALUES (?, 0)", (session_id,))
+            db.execute("INSERT OR REPLACE INTO threads VALUES (?, 1, 0, ?)", (session_id, str(path)))
 
     return Distill(), write
 
@@ -169,6 +169,8 @@ def test_equal_dialogue_and_host_id_in_two_roots_do_not_reuse_a_job(device, tmp_
     note = _note("blue")
     for name in ("writer", "reader"):
         write("shared-id", tmp_path / name, note["text"], file_id=name)
+    assert not d.sessions(clients=["codex"])["sessions"]  # ambiguous locators are never auto-selected
+    d = Distill(archived_only=False)
     selected = [d.source(row)["verified_session"] for row in d.sessions(clients=["codex"])["sessions"]]
     assert len({row["source_id"] for row in selected}) == 2
     assert len({row["source_revision"] for row in selected}) == 1
