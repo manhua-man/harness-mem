@@ -75,7 +75,8 @@ class CodexAdapter:
     ) -> list[SessionRecord]:
         """Discover both native rollout roots without rendering conversations."""
         from harness_mem.adapters.archives import codex_archives
-        approved = codex_archives(self) if archived_only else None
+        approved = codex_archives(self, issues=issues) if archived_only else None
+        mismatched_headers = 0
         records: dict[str, SessionRecord] = {}
         for source_kind, root in (
             ("codex-current", self.sessions_dir), ("codex-archive", self.archive_dir),
@@ -97,6 +98,7 @@ class CodexAdapter:
                     roots, header = read_jsonl_metadata(path, client="codex")
                     session_id = str(header.get("id") or rollout_stem(path).removeprefix("rollout-"))
                     if archived_only and header.get("id") != approved[path]:
+                        mismatched_headers += 1
                         continue
                     record = metadata_record(
                         path, session_id, project_roots=roots, source_kind=source_kind,
@@ -120,6 +122,9 @@ class CodexAdapter:
                         code="invalid_compression" if isinstance(exc, InvalidRolloutCompression) else "session_scan_failed",
                         message=f"Failed to inspect Codex session file {path}: {exc}", path=path,
                     )
+        if mismatched_headers and issues is not None:
+            issues.append(dict(level="info", code="codex_archive_header_mismatch", count=str(mismatched_headers),
+                               message="Codex session headers do not match the archive index"))
         ordered = sorted(records.values(), key=session_sort_key, reverse=True)
         return ordered if limit is None else ordered[:limit]
 

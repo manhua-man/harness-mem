@@ -898,6 +898,16 @@ async def _current_entries(
 
     store = backend.structured_store.knowledge_store
     entries = await store.list_entries(project_name, project_root=project_root, by_owner=True)
+    if entries and getattr(backend, "data_dir", None):
+        from contextlib import closing
+        from harness_mem.knowledge_freshness import attach_files, stale_entries
+        from harness_mem.storage.canonical_store import CanonicalStoreRuntime, canonical_store_path
+        if canonical_store_path(backend.data_dir).is_file():
+            with closing(CanonicalStoreRuntime(backend.data_dir, read_only=True)) as reader:
+                attach_files(reader, entries)
+            outdated = stale_entries(backend.data_dir, entries)
+            if outdated:
+                entries = [entry for entry in entries if entry.id not in outdated]
     if source_kinds is not None:
         source_kinds.update(await store.source_kinds_by_entry(entries))
     return entries

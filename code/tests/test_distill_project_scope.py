@@ -76,6 +76,7 @@ def test_mixed_batch_scopes_recommendations_replacements_and_search(device, tmp_
     batch = first["batch_id"]
     assert first["project"] == "alpha", first
     assert first == Distill().open(batch_id=batch)
+    assert d.review(first, [blue])["ready"]
     saved = d.save(first, [blue])
     assert saved.get("readback_verified"), saved
     old, = d.find(first, "dashboard", where="knowledge")["matches"]
@@ -89,6 +90,7 @@ def test_mixed_batch_scopes_recommendations_replacements_and_search(device, tmp_
     assert not d.find(second, "dashboard", where="knowledge")["matches"]
     forged = dict(green, replace=old["choice"], why="Attempt to replace an unrelated project.")
     assert d.save(second, [forged])["error"] == "needs_review"
+    assert d.review(second, [green])["ready"]
     assert d.save(second, [green])["readback_verified"]
     assert _statements("alpha") == [blue["text"]]
     assert _statements(other) == [green["text"]]
@@ -98,6 +100,7 @@ def test_mixed_batch_scopes_recommendations_replacements_and_search(device, tmp_
     assert third["related"] == [old]
     assert d.find(third, "dashboard", where="knowledge")["matches"] == [old]
     corrected = dict(red, replace=old["choice"], why="The dashboard color changed.")
+    assert d.review(third, [corrected])["ready"]
     assert d.save(third, [corrected])["removed_count"] == 1
     assert Distill().open(batch_id=batch)["status"] == "completed"
     assert _statements("alpha") == [red["text"]]
@@ -129,6 +132,7 @@ def test_explicit_owner_survives_new_device_selection_and_pause(device, tmp_path
     selected = d.sessions(clients=["codex"], project_root=str(root), project_name="publisher")["sessions"]
     first = d.open(sessions=selected)
     assert first["project"] == "publisher"
+    assert d.review(first, [blue])["ready"]
     assert d.save(first, [blue])["readback_verified"]
     write("second", root, green["text"])
     page = d.open(sessions=d.sessions(clients=["codex"])["sessions"])
@@ -154,6 +158,7 @@ def test_unclassified_sources_do_not_share_a_project(device, tmp_path):
         owners.add(page["project"])
         assert page["related"] == []
         assert not d.find(page, "dashboard", where="knowledge")["matches"]
+        assert d.review(page, [note])["ready"]
         saved = d.save(page, [note])
         assert saved.get("readback_verified"), saved
         assert _statements(page["project"]) == [note["text"]]
@@ -196,6 +201,7 @@ def test_shared_profile_label_keeps_workspace_identity_after_narrowing(device, t
         write(name, root, _note("blue")["text"])
     first = d.open(sessions=d.sessions(clients=["codex"])["sessions"])
     assert first["project"] == "dashboard"
+    assert d.review(first, [_note("blue")])["ready"]
     assert d.save(first, [_note("blue")])["readback_verified"]
     second = d.open(batch_id=first["batch_id"])
     assert second["project"].startswith("dashboard-") and not second["related"]

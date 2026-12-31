@@ -35,6 +35,7 @@ def test_identical_content_across_scope_and_mtime_requires_real_completion(devic
     with pytest.raises(ValueError, match="another project"):
         d.open(batch_id=batch, project_root=str(tmp_path / "beta"))
     assert batch not in str(d.sessions(clients=["codex"], project_root=str(tmp_path / "beta")))
+    assert d.review(page, [_note("blue")])["ready"]
     result = d.save(page, [_note("blue")])
     assert result["saved"] == 1 and result["readback_verified"]
     assert _rows(d, project)[0]["processing"] == "completed"
@@ -60,12 +61,14 @@ def test_conflicting_values_duplicate_counts_and_replayed_receipts(device, tmp_p
         write(sid, tmp_path / "alpha", note["text"])
     rows = {r["session_id"]: r for r in _rows(d)}
     p = d.open(sessions=[rows["a"]])
-    partial = d.save(p, [blue, dict(blue, title="Again")])
-    assert partial["issues"][0]["note"] == 2 and partial["saved"] == 1
-    retry = d.open(batch_id=p["batch_id"])
-    assert d.save(retry, [], outcome="Identical duplicate.")["status"] == "completed"
+    mixed = [blue, dict(blue, title="Again")]
+    assert not d.review(p, mixed)["ready"]
+    blocked = d.save(p, mixed)
+    assert blocked["issues"][0]["note"] == 2 and not blocked["success"]
+    assert d.save(p, [blue])["status"] == "completed"
     assert d.open(batch_id=p["batch_id"])["saved"] == 1
     q = d.open(sessions=[rows["b"]])
+    assert d.review(q, [blue])["ready"]
     second = d.save(q, [blue])
     assert second["confirmed"] == 1 and second["saved"] == 0
     last = d.open(sessions=[rows["c"]])
@@ -73,6 +76,7 @@ def test_conflicting_values_duplicate_counts_and_replayed_receipts(device, tmp_p
     assert old["module"] == ["UI", "Dashboard"]
     assert d.save(last, [red])["error"] == "needs_review"
     changed = dict(red, replace=old["choice"], why="New user choice.")
+    assert d.review(last, [changed])["ready"]
     first = d.save(last, [changed], pending=["Check rendering."])
     replay = Distill(d.data_dir).save(last, [dict(reversed(list(changed.items())))], pending=["Check rendering."])
     for key in ("saved", "removed_count", "note", "unfinished_work", "confirmed"):
@@ -84,9 +88,10 @@ def test_conflicting_values_duplicate_counts_and_replayed_receipts(device, tmp_p
 
 def test_new_batch_agent_checks_operation_and_limits_its_access(archive):
     path, _ = archive
-    report = "The tests passed."
+    transient = "The tests passed."
+    report = "The tests passed with cargo test --locked."
     _rewrite(path, _write(path, delegated=True), _event("local-tools", "24 passed"),
-             _message("assistant", report))
+             _message("assistant", transient), _message("assistant", report))
     d = Distill()
     page = d.open(sessions=_rows(d), archived_only=True)
     pages = agent.Pages(d, page)
@@ -95,7 +100,11 @@ def test_new_batch_agent_checks_operation_and_limits_its_access(archive):
     match, = pages.call("find", dict(page=token, query="24 passed", where="tools"))["matches"]
     operation = {"call": "cargo test", "result": "24 passed", "for": "tests passed", "as": "execution",
                  "choice": match["choice"]}
-    note = dict(title="Test run", text=report, quote=[report, operation])
+    status = dict(title="Test run", text=transient, quote=[transient, operation])
+    rejected = pages.call("review", dict(page=token, notes=[status]))
+    assert rejected["checks"][0]["verdict"] == "NOT_APPLICABLE"
+    note = dict(title="Locked dependency test command", text=report, quote=[report, operation],
+                why="Reproduce the test with the project lockfile.")
     spec = next(t["inputSchema"] for t in agent.TOOLS if t["name"] == "save")
     assert set(operation) <= agent.QUOTE["anyOf"][1]["properties"].keys()
     assert {"notes", "outcome", "pending", "session_notes", "conflicts"} <= spec["properties"].keys()
@@ -103,6 +112,7 @@ def test_new_batch_agent_checks_operation_and_limits_its_access(archive):
     assert pages.call("save", dict(page=token, notes=[unsafe]))["error"] == "unsupported_arguments"
     bad = dict(note, quote=[report, dict(operation, choice="wrong")])
     assert pages.call("save", dict(page=token, notes=[bad]))["error"] == "needs_review"
+    assert pages.call("review", dict(page=token, notes=[note]))["ready"]
     result = pages.call("save", dict(page=token, notes=[note]))
     assert result["saved"]["readback_verified"] and result["next"]["status"] == "completed"
     for f in d.data_dir.rglob("*"):
@@ -124,6 +134,7 @@ def test_file_negation_and_invented_quote_do_not_become_facts(archive):
     result = d.save(page, bad)
     assert result["error"] == "needs_review" and [x["note"] for x in result["issues"]] == [1, 2]
     assert not canonical_store_path(d.data_dir).exists()
+    assert d.review(page, [dict(title="Dashboard", text=original)])["ready"]
     assert d.save(page, [dict(title="Dashboard", text=original)])["saved"] == 1
 
 
@@ -142,6 +153,7 @@ def test_json_only_and_multiline_fail_before_store_is_changed(device, tmp_path):
     assert not canonical_store_path(d.data_dir).exists()
     assert json.loads(old.read_bytes())["id"] == "legacy"
     old.unlink()
+    assert d.review(page, [blue])["ready"]
     assert d.save(page, [blue])["saved"] == 1
     assert d.save(d.open(sessions=[rows["b"]]), [multi])["error"] == "needs_review"
     assert search("Dashboard", data_dir=d.data_dir)["memories"][0]["statement"] == blue["text"]
@@ -154,11 +166,15 @@ def test_process_waits_for_verified_completion_and_replays_without_a_model(devic
     write("b", tmp_path / "alpha", "A short greeting.")
     calls = []
 
-    def model(cfg, pages, receipt):
+    def model(cfg, pages, receipt, *, inspection=None):
+        if inspection is not None:
+            return {"items": [[c["n"], "keep", "项目设置"] for c in inspection["candidates"]], "missing": []}
         calls.append(pages.current["batch_id"])
         while pages.current.get("page"):
             p = pages.current
             payload = {"notes": [blue]} if p["session"] == "a" else {"notes": [], "outcome": "Greeting only."}
+            if payload["notes"]:
+                assert pages.call("review", dict(page=p["page"], notes=payload["notes"]))["ready"]
             result = pages.call("save", dict(page=p["page"], **payload))
             assert result["saved"]["readback_verified"]
 

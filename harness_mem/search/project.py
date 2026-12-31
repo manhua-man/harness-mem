@@ -36,10 +36,11 @@ def _encode(value: Any) -> str:
 
 def read_current_rows(
     directory: Path, owner: str | None, topic: list[str] | None = None,
-    *, sources: dict[str, list[dict]] | None = None,
+    *, sources: dict[str, list[dict]] | None = None, stale: dict[str, str] | None = None,
 ) -> tuple[list[KnowledgeEntry], dict[str, tuple[str, ...]]]:
     """Read knowledge and provenance in one snapshot, without bootstrapping a writer."""
     from harness_mem.core.schemas.knowledge import KnowledgeEntry
+    from harness_mem.knowledge_freshness import attach_files, stale_entries
     from harness_mem.storage.canonical_store import CanonicalStoreRuntime, canonical_store_path
     from harness_mem.storage.knowledge_store import KnowledgeStore
 
@@ -57,6 +58,13 @@ def read_current_rows(
             KnowledgeEntry.from_dict(v) for v in payloads
             if not topic or v["module_path"][:len(topic)] == topic
         ]
+        attach_files(store, entries)
+        outdated = stale_entries(directory, entries)
+        if stale is None:
+            entries = [entry for entry in entries if entry.id not in outdated]
+        else:
+            # Only explicit review callers receive obsolete bodies and choices.
+            stale.update(outdated)
         wanted = {e.id: e.project_name for e in entries if e.source_report is None}
         origins = {e.project_name for e in entries} if sources is not None else set(wanted.values())
         links = store.list_payloads(

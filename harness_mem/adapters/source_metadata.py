@@ -18,7 +18,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from harness_mem.adapters.codex_messages import delegated_request, extract_archived_text, sanitize_archived_user_text
-from harness_mem.adapters.codex_rollout import read_rollout_bytes
+from harness_mem.adapters.codex_rollout import is_compressed_rollout, read_rollout_bytes
 from harness_mem.adapters.protocol import SessionRecord
 
 
@@ -290,7 +290,7 @@ def read_jsonl_metadata(
 
 def _codex_prefix(path: Path, budget: int, size: int) -> tuple[bytes, bool]:
     """Use decompressed lengths to detect truncation and extend only a long first header."""
-    compressed = path.name.lower().endswith(".jsonl.zst")
+    compressed = is_compressed_rollout(path)
     ceiling = MAX_CODEX_HEADER_BYTES if budget == HEADER_BYTES else budget
     while True:
         data = read_rollout_bytes(path, limit=budget + int(compressed))
@@ -353,6 +353,11 @@ def _read_jsonl_metadata(
             # Full inspection independently verifies the cut and local roots.
             break
     if client == "codex":
+        # A turn id cannot establish the identity of the archived thread.
+        native_id = codex_headers[0]["payload"].get("id") if codex_headers else None
+        header.pop("id", None)
+        if isinstance(native_id, str) and native_id.strip():
+            header["id"] = native_id
         header["codex_session_origin"] = codex_session_origin(codex_headers)
     return tuple(dict.fromkeys(roots)), header
 

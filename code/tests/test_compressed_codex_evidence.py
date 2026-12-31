@@ -77,7 +77,7 @@ def _write(path: Path, *, delegated=False):
         {"type": "response_item", "payload": {"type": "function_call", "name": "inspect", "call_id": "1",
                                               "arguments": "Check receipts"}},
         {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "1",
-                                              "output": "Local result"}},
+                                              "output": "Local result: " + REPORT}},
         {"type": "response_item", "payload": {"type": "message", "role": "assistant",
                                               "content": [{"type": "output_text", "text": REPORT}]}},
     ]
@@ -109,10 +109,12 @@ def test_compressed_evidence_is_local_and_bound_to_the_file(archive, tmp_path, d
     call_line, = [i for i, line in enumerate(raw.splitlines(), 1) if b"Check receipts" in line]
     assert match["choice"] == sha256(f"{digest}:{call_line}:1".encode()).hexdigest()[:16]
     assert not agent.find(packet, "Parent operation", where="tools")["matches"]
-    saved = agent.save(packet, [{
+    notes = [{
         "title": "Separate batch receipts", "text": REPORT, "topic": "Maintenance",
         "quote": [REPORT, {"result": "Local result"}],
-    }])
+    }]
+    assert agent.review(packet, notes)["ready"]
+    saved = agent.save(packet, notes)
     assert saved["success"] and saved["readback_verified"], saved
     batch = packet["batch_id"]
     denied = {"success": False, "error": "no_source_deletion_for_knowledge_batches"}

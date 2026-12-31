@@ -48,11 +48,14 @@ def settings(db):
 
 def status(db):
     last = db.execute("SELECT * FROM runs ORDER BY rowid DESC LIMIT 1").fetchone()
+    last_run = {**dict(last), "usage": json.loads(last["usage"])} if last else None
+    if last_run and "_review_summary" in last_run["usage"]:
+        last_run["review_summary"] = last_run["usage"].pop("_review_summary")
     return dict(settings=settings(db), counts=dict(db.execute(
         "SELECT state, count(*) FROM events GROUP BY state")),
         failures=[dict(row) for row in db.execute(
             "SELECT sid,error FROM events WHERE state='failed'")],
-        last_run={**dict(last), "usage": json.loads(last["usage"])} if last else None)
+        last_run=last_run)
 
 
 def enqueue(db, home, event):
@@ -124,9 +127,13 @@ def dispatch(db, cfg, rows, process):
             db.execute("UPDATE events SET state=?,error=? WHERE sid=? AND stamp=?",
                        ("done" if ok else "failed", None if ok else failed.get(sid, error),
                         sid, row["stamp"]))
+        # Keep existing queue files readable. Only counts, never draft bodies or tool evidence.
+        usage = dict(receipt.get("usage", {}))
+        if receipt.get("review_summary"):
+            usage["_review_summary"] = receipt["review_summary"]
         db.execute("INSERT INTO runs VALUES(?,?,?,?,?,?,?)",
                    (started, time.time(), len(rows), len(done), receipt.get("batch_id"),
-                    json.dumps(receipt.get("usage", {})), error))
+                    json.dumps(usage), error))
 
 
 def work(root, process, active):

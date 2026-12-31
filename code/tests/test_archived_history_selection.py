@@ -565,6 +565,7 @@ def test_opencode_v2_can_distill_but_never_delete(tmp_path, monkeypatch):
     rows = d.sessions(clients=["opencode"])["sessions"]
     assert [r["session_id"] for r in rows] == ["done"]
     page = d.open(sessions=rows)
+    assert d.review(page, [{"title": "Dashboard color", "text": "Use blue for the dashboard."}])["ready"]
     assert d.save(page, [{"title": "Dashboard color", "text": "Use blue for the dashboard."}])["readback_verified"]
     batch = page["batch_id"]
     assert d.open(batch_id=batch)["cleanup"]["sessions"][0]["reason"] == "opencode_distill_only"
@@ -601,13 +602,22 @@ def test_first_recovery_has_no_work_or_side_effects(tmp_path):
 def test_cursor_partial_retry_never_clears_unreviewed_work(native_archives, tmp_path, revoked):
     from harness_mem.distill import Distill
 
-    _, database, _, _ = native_archives
+    root, database, _, _ = native_archives
+    rule = "Keep release notes in the project directory."
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("UPDATE cursorDiskKV SET value=? WHERE key='bubbleId:closed:b'",
+                   (json.dumps(dict(bubbleId="b", text=rule, type=1)),))
     data = tmp_path / "partial"
     d = Distill(data, auto_cleanup=True)
     page = d.open(sessions=d.sessions(clients=["cursor"])["sessions"])
     batch = page["batch_id"]
-    note = dict(m=1, title="Greeting", text="Hello there", quote="Hello there")
-    partial = d.save(page, [note, dict(note, quote="missing")], pending=["Verify the decision."])
+    policy = "Publish a separate invoice for each client."
+    (root / "policy.txt").write_text(policy, encoding="utf8")
+    notes = [dict(m=1, title="Release notes", text=rule, quote=rule),
+             dict(title="Invoices", text=policy, quote={"file":"policy.txt", "quote":policy})]
+    assert d.review(page, notes)["ready"]
+    (root / "policy.txt").write_text("Changed.", encoding="utf8")
+    partial = d.save(page, notes, pending=["Verify the decision."])
     assert partial["saved"] == 1 and partial["status"] == "pending"
     assert d.cleanup(batch, apply=True)["error"] == "batch_not_verified"
     retry = Distill(data).open(batch_id=batch)

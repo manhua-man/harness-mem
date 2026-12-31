@@ -19,7 +19,8 @@ def test_several_knowledge_owners_share_one_verified_source(archive):
     page = _open(d)
     origin = page["project"]
     notes = [
-        {"title": "Receipts", "text": REPORT, "owner": "billing", "topic": "Imports"},
+        {"title": "Receipts", "text": REPORT, "owner": "billing", "topic": "Imports",
+         "quote": [REPORT, {"call": "Check receipts", "result": "Local result"}]},
         {"title": "Exports", "text": rule, "owner": "billing", "topic": "Access"},
         {"title": "Renders", "text": copies, "owner": "studio", "topic": ["Rendering", "Review"]},
     ]
@@ -27,6 +28,9 @@ def test_several_knowledge_owners_share_one_verified_source(archive):
     assert list_projects() == []
     assert not d.save(page, notes)["success"]
     owners = ["billing", "studio"]
+    assert not d.review(page, notes)["ready"]
+    assert d.review(page, notes, allowed_owners=owners)["ready"]
+    assert list_projects() == []
     result = Distill().save(page, notes, allowed_owners=owners)
     assert result.get("readback_verified"), result
     assert len(result["knowledge_changes"]) == 3

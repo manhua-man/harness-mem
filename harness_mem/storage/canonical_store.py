@@ -437,6 +437,47 @@ class CanonicalStoreRuntime:
             """)
             return [json.loads(row[0]) for row in rows]
 
+    def knowledge_review_states(self) -> dict[tuple[str, str], dict]:
+        """Latest explicit visibility decision. Existing databases need no schema change."""
+        with self._lock:
+            if not _table_exists(self._conn, "canonical_transaction_records"):
+                return {}
+            rows = self._conn.execute("""
+                SELECT json_extract(result_json, '$.knowledge.visibility')
+                FROM canonical_transaction_records
+                WHERE idempotency_key GLOB 'knowledge-visibility:*' ORDER BY rowid
+            """)
+            result = {}
+            for row in rows:
+                state = json.loads(row[0])
+                result[state["storage_project"], state["id"]] = state
+            return result
+
+    def knowledge_file_bindings(self) -> dict[tuple[str, str], dict]:
+        """Latest file attestation or revocation, atomic with its original knowledge write."""
+        with self._lock:
+            if not _table_exists(self._conn, "canonical_transaction_records"):
+                return {}
+            rows = self._conn.execute("""
+                SELECT binding.value FROM canonical_transaction_records AS tx,
+                    json_each(tx.result_json, '$.knowledge.bindings') AS binding
+                WHERE (instr(tx.result_json, '"file_dependencies"') > 0
+                       OR instr(tx.result_json, '"file_version"') > 0)
+                  AND json_extract(binding.value, '$.change') IN ('added', 'replaced')
+                  AND (json_type(binding.value, '$.file_dependencies') IS NOT NULL
+                       OR json_type(binding.value, '$.file_version') IS NOT NULL)
+                ORDER BY tx.rowid
+            """)
+            result = {}
+            for row in rows:
+                binding = json.loads(row[0])
+                key = binding["project"], binding["id"]
+                if binding.get("file_dependencies") or binding.get("file_version"):
+                    result[key] = binding
+                else:
+                    result.pop(key, None)
+            return result
+
     def apply_payload_transaction(
         self,
         *,

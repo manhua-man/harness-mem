@@ -679,16 +679,19 @@ def _codex_task_state_db_path(
     return None
 
 
-def _codex_archive_path_matches(path: Path, indexed: object) -> bool:
-    """Desktop may keep the JSONL locator after compressing the file in place."""
+def _codex_archive_locator(indexed: object) -> Path | None:
     if not isinstance(indexed, str) or not indexed:
-        return False
+        return None
     if os.name == "nt":
         indexed = indexed.replace("/", "\\").removeprefix("\\\\?\\")
     locator = Path(indexed)
-    if not locator.is_absolute():
-        return False
-    return locator == path or (path.suffix.lower() == ".zst" and locator == path.with_suffix(""))
+    return locator if locator.is_absolute() else None
+
+
+def _codex_archive_path_matches(path: Path, indexed: object) -> bool:
+    """Desktop may keep the JSONL locator after compressing the file in place."""
+    locator = _codex_archive_locator(indexed)
+    return locator == path or (path.suffix.lower() in {".zst", ".zstd"} and locator == path.with_suffix(""))
 
 
 def _probe_codex_task_activity(
@@ -706,8 +709,21 @@ def _probe_codex_task_activity(
 
     archive = cleanup_path if cleanup_path is not None and cleanup_path.parent.name == "archived_sessions" else None
     if archive is not None:
-        counterpart = archive.with_suffix("") if archive.suffix.lower() == ".zst" else archive.with_suffix(".jsonl.zst")
-        if os.path.lexists(counterpart):
+        from harness_mem.adapters.archives import _codex_state, codex_rollout_locations
+
+        # Read support for a continuation, compression format or newer index
+        # must not silently expand the legacy file-deletion permission.
+        if archive.suffix.lower() == ".zstd":
+            return "unknown"
+        plain = archive.with_suffix("") if archive.suffix.lower() == ".zst" else archive
+        variants = (plain, plain.with_suffix(".jsonl.zst"), plain.with_suffix(".jsonl.zstd"))
+        if any(os.path.lexists(other) for other in variants if other != archive):
+            return "unknown"
+        home = archive.parent.parent
+        if state_db_path and state_db_path.name == "state_5.sqlite" and _codex_state(home) != state_db_path:
+            return "unknown"
+        copies = codex_rollout_locations(home / "sessions", archive.parent, {session_id})
+        if copies[session_id] != [archive]:
             return "unknown"
     if state_db_path is None:
         return "inactive"
@@ -1167,7 +1183,7 @@ def _validate_source_shape(
     elif source.client in {"codex", "codex-archive"}:
         from harness_mem.adapters.codex_rollout import is_rollout_path, rollout_stem
 
-        if not is_rollout_path(path):
+        if not is_rollout_path(path) or path.suffix.lower() == ".zstd":
             return "native_source_shape_mismatch"
         if not source.session_id or source.session_id not in rollout_stem(path):
             return "native_source_session_mismatch"

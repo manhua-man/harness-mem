@@ -12,12 +12,16 @@ class InvalidRolloutCompression(OSError):
     """The Zstandard stream failed verification, distinct from an I/O error."""
 
 
+def is_compressed_rollout(path: Path) -> bool:
+    return path.name.lower().endswith((".jsonl.zst", ".jsonl.zstd"))
+
+
 def is_rollout_path(path: Path) -> bool:
-    return path.name.startswith("rollout-") and path.name.lower().endswith((".jsonl", ".jsonl.zst"))
+    return path.name.startswith("rollout-") and (path.suffix.lower() == ".jsonl" or is_compressed_rollout(path))
 
 
 def rollout_stem(path: Path) -> str:
-    return path.with_suffix("").stem if path.name.lower().endswith(".jsonl.zst") else path.stem
+    return path.with_suffix("").stem if is_compressed_rollout(path) else path.stem
 
 
 def rollout_files(root: Path, *, recursive: bool = False) -> Iterator[Path]:
@@ -32,7 +36,7 @@ def decode_rollout_bytes(path: Path, raw: bytes) -> bytes:
     A streaming reader can return a valid JSONL prefix on a truncated frame.
     Such a prefix is useful for inventory only, never for ingest or cleanup.
     """
-    if not path.name.lower().endswith(".jsonl.zst"):
+    if not is_compressed_rollout(path):
         return raw
     out = bytearray()
     decoder = None
@@ -60,7 +64,7 @@ def read_rollout_bytes(path: Path, *, limit: int | None = None) -> bytes:
     if limit < 0:
         raise ValueError("negative rollout prefix size")
     with path.open("rb") as stream:
-        if not path.name.lower().endswith(".jsonl.zst"):
+        if not is_compressed_rollout(path):
             return stream.read(limit)
         try:
             with zstd.ZstdDecompressor().stream_reader(stream, read_across_frames=True) as reader:

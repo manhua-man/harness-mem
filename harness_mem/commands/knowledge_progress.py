@@ -1,7 +1,7 @@
 """Metadata-only checkpoints. No conversation, excerpts or copies of knowledge."""
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from hashlib import sha256
 import json
@@ -16,6 +16,12 @@ FILE = "distill-progress.sqlite"
 
 def digest(value):
     return sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def version_key(native, project_root):
+    """Bind discovery, review and recovery to the same native version."""
+    return digest([native.client, native.session_id, project_root, native.source_uri,
+                   native.native_digest, native.native_input_digest])
 
 
 @contextmanager
@@ -48,6 +54,8 @@ def progress(root, *, readonly=False):
               job TEXT PRIMARY KEY, client TEXT NOT NULL, identity TEXT NOT NULL, seal TEXT NOT NULL,
               batch TEXT, token TEXT UNIQUE, intent TEXT, committed INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS namespaces (root TEXT PRIMARY KEY, project TEXT UNIQUE);
+            CREATE TABLE IF NOT EXISTS packet_checks (
+              job TEXT PRIMARY KEY, covered TEXT DEFAULT '[]', review TEXT DEFAULT '{}');
         """)
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -93,6 +101,16 @@ def paused(db, job):
 
 def note_path(root, job):
     return root / "distill-notes" / (job + ".md")
+
+
+UNRESOLVED = {"UNANSWERED", "PARTIAL", "STALE"}
+
+
+def review_pending(proof):
+    return bool(proof.get("skip_reason") == "unverified"
+                or proof.get("independent", {}).get("missing")
+                or "unverified" in proof.get("points", {}).values()
+                or UNRESOLVED.intersection(proof.get("verdicts", {}).values()))
 
 
 def check(root, row):
@@ -154,21 +172,74 @@ def locator(row):
     return digest([row["client"], row["session_id"], normalized_root(row.get("project_root", ""))])
 
 
-def _lookup(root, db, row):
-    item = db.execute("""SELECT w.* FROM aliases a JOIN work w ON a.job=w.job WHERE a.ref=?""",
-                      (row["reference_id"],)).fetchone()
-    # An alternate scope or a changed mtime invalidates the discovery reference.
-    # A locator hit is only a hint. Prove the content again before claiming success.
-    if item or row.get("origin") != "native":
-        return item
-    if not db.execute("SELECT 1 FROM aliases WHERE ref=?", (locator(row),)).fetchone():
-        return None
-    from harness_mem.commands.knowledge_pages import _selection
-    try:
-        _, _, verified = _selection(root, [row], None, row.get("archive_state") == "archived")
-    except (ValueError, OSError):
-        return None
-    return db.execute("SELECT * FROM work WHERE job=?", (verified[0][-1],)).fetchone()
+def host_summary(result, clients):
+    """Distinguish an empty inventory, a host without archive evidence and a failed scan."""
+    from harness_mem.commands.session_inventory import ARCHIVE_CLIENTS, inventory_clients
+
+    processing, issues, reviews = defaultdict(Counter), defaultdict(Counter), Counter()
+    for row in result.get("sessions", []):
+        if row.get("ownership") in {"project", "source"}:
+            processing[row["client"]][row["processing"]] += 1
+            if row.get("review_pending"):
+                reviews[row["client"]] += 1
+    for issue in result.get("issues", []):
+        issues[issue["client"]][issue["reason"]] += issue.get("count", 1)
+    return {client: dict(archive_supported=client in ARCHIVE_CLIENTS,
+                         sessions=sum(processing[client].values()), processing=dict(processing[client]),
+                         issues=dict(issues[client]), **({"review_pending": reviews[client]} if reviews[client] else {}))
+            for client in inventory_clients(clients)}
+
+
+_AUTO_EMPTY = digest(dict(outcome="empty_draft", pending=[], conflicts=[], session_notes=[], decisions=None))
+
+
+def _lookup(root, db, rows):
+    """Recheck alternate locators together. Never retain the reread conversation bodies."""
+    from harness_mem.commands.session_inventory import collect_session_inventory, resolve_session_scope
+
+    found = {}
+    groups = defaultdict(list)
+    for row in rows:
+        if row["ownership"] not in {"source", "project"} or row["readability"] in {"excluded", "unreadable"}:
+            continue
+        ref = row["reference_id"]
+        item = db.execute("SELECT w.* FROM aliases a JOIN work w ON a.job=w.job WHERE a.ref=?", (ref,)).fetchone()
+        # Old automatic skips did not bind an assistant-only answer to its native
+        # bytes. An explicit user review (even one called "empty_draft") has a
+        # different request digest. Keep broken receipts visible to check().
+        if item and not (row["client"] == "codex" and item["state"] == "skipped"
+                         and item["request"] == _AUTO_EMPTY and check(root, item) == "skipped"
+                         and "review" not in json.loads(item["receipt"])):
+            found[ref] = item
+            continue
+        if row.get("origin") != "native":
+            continue
+        if item or db.execute("SELECT 1 FROM aliases WHERE ref=?", (locator(row),)).fetchone():
+            groups[row["client"], row.get("archive_state") == "archived"].append(row)
+
+    # Each discovery result has a single scope. Recheck admission and the
+    # exact metadata reference before using a digest from that scope.
+    for (client, archived), selected in groups.items():
+        try:
+            name, workspace = (("global", None) if selected[0].get("scope") == "all"
+                               else resolve_session_scope(root, sessions=selected))
+            inventory = collect_session_inventory(
+                root, project_root=workspace, project_name=name, clients=[client],
+                selected_sessions=selected, archived_only=archived, versions_only=True,
+            )
+        except (OSError, ValueError):
+            continue
+        for row in selected:
+            ref = row["reference_id"]
+            if ref not in inventory.versions:
+                continue
+            key, owner = inventory.versions[ref]
+            item = db.execute("SELECT * FROM work WHERE job=? AND project=?", (key, owner)).fetchone()
+            if item:
+                found[ref] = item
+            else:
+                row["processing"] = "pending"
+    return found
 
 
 def annotate(root, result):
@@ -178,14 +249,23 @@ def annotate(root, result):
         if not exists(db, "runs"):
             return result
         active = set()
-        for row in result.get("sessions", []):
+        rows = result.get("sessions", [])
+        jobs = _lookup(root, db, rows)
+        for row in rows:
             if row["ownership"] not in {"source", "project"}:
                 continue
-            item = _lookup(root, db, row)
+            item = jobs.get(row["reference_id"])
             if not item:
                 continue
             row["processing"] = check(root, item)
             if row["processing"] in {"completed", "skipped"}:
+                if review_pending(json.loads(item["receipt"])):
+                    row["review_pending"] = True
+                    workspace = "" if row.get("scope") == "all" else normalized_root(row["project_root"])
+                    row["review_batches"] = [r[0] for r in db.execute("""
+                        SELECT DISTINCT r.id FROM selections s JOIN runs r ON s.batch=r.id
+                        WHERE s.job=? AND r.root=? AND r.archived=1 AND r.id LIKE 'notes-packet1-%'""",
+                        (item["job"], workspace))]
                 continue
             workspace = "" if row.get("scope") == "all" else normalized_root(row["project_root"])
             for run in db.execute("""SELECT r.* FROM runs r JOIN selections s ON r.id=s.batch

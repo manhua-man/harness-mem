@@ -9,6 +9,8 @@ description: 用户问“上次怎么定的”“以前为什么没采用”“�
 
 旧库的来源在 `source` 或本页来源表。把 `account_only` 当作对应说话人当时的记述，不能据此推定当前事实或用户许可。定位证据用 `read_project(..., source_details=True)` 或检索详情，缺出处时注明限制。
 
+已降级的版本不进入默认检索和项目通读。如需盘点存量疑点，由整理入口按项目只读复核。新整理的项目文件事实在检索和通读时会复核文件。文件变更、缺失或无法核实时，该条暂不返回。空结果不能证明从未记录。已有批次号且用户要求复审时，用 Distill 的 `check` 查原因。没有文件校验记录的旧知识仍需另核时效。
+
 1. 在宿主可用的 Python 环境里导入 `from harness_mem.search import search`。在本仓库使用已有开发环境。普通回忆问题由 Agent 自主判断是否需要检索，使用 `search(原话, mode="knowledge")`。新知识只保存正文，不附引文或来源游标。不自动补查原始对话。明确找原话、会话、未提炼内容，用 `mode="history"`。限定只查知识库则用 `mode="knowledge"`。默认跨项目，用户明确限定项目时才传 `scope="project", project_name=项目名`。
 2. 逐条读取 `memories`。有 `statement` 的条目已含完整正文，无需再次展开。有 `preview` 的条目可能只显示正文中间一段，选中后用同一查询、范围和上下文，传给 `search(..., detail="full", read_cursor=条目的读取游标)` 取回正文。需要另查来源定位时可用 `detail="candidates"` 取得对应条目的游标再读详情。分页沿用原查询以及 `continuation.arguments`。复合问题的匹配位置仅用于定位，逐项阅读正文后判断能否回答。
 3. 仅针对旧库且用户明确需要追溯时，可用 `mode="auto"` 取得旧版来源游标。当某条旧知识与问题相关，但仍需核实条件、例外、说话人或原话时，可按它的 `source_cursor` 回读。沿用原查询、范围和上下文，调用 `search(原查询, mode="auto", detail="full", read_cursor=条目["source_cursor"])`，逐轮阅读 `original` 里的 `messages`。这是保存知识时引用的对话，可能有多轮。按需选择回读、跨会话补查或直接回答。来源缺失、版本变化或无法唯一定位时，检查 `unavailable` 数量，必要时用历史搜索独立核对。用户限定只查知识时不展开原文。

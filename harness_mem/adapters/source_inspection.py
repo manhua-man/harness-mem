@@ -51,6 +51,9 @@ class InspectedSource:
     hermes_cleanup_sha256: str | None = None
     antigravity_cleanup_sha256: str | None = None
     observed_rendering: str | None = None
+    # Explicit local final answers with no retained user turn. Review-only,
+    # never part of the transcript, source ledger, or a user's statements.
+    review_finals: tuple[str, ...] = ()
 
     @property
     def native_cleanup_file_kind(self) -> str | None:
@@ -273,17 +276,30 @@ def read_native_source(adapter: Any, client: str, record: SessionRecord, *, proj
         records, error = _records(native_text, client)
         roots = structured_roots(records, client)
         readability = error or classify_records(records, client)
-        del records
-        metadata, turns = parse_codex_archive_jsonl_session(path, content=native_text)
+        issues = []
+        metadata, turns = parse_codex_archive_jsonl_session(path, records=records, issues=issues)
+        if issues:
+            raise ValueError(issues[0]["code"])
         if metadata.get("native_session_id") not in (None, session_id):
             raise ValueError("Codex header does not match the selected session")
         text = render_codex_conversation(turns)
+        finals = []
+        if not text.strip() and not error and readability == "readable":
+            from harness_mem.adapters.codex_messages import extract_archived_text
+            for row in records[codex_history_start(records):]:
+                payload = row.get("payload")
+                if (row.get("type") == "response_item" and isinstance(payload, dict)
+                        and payload.get("type") == "message" and payload.get("role") == "assistant"
+                        and payload.get("phase") == "final_answer"):
+                    answer = extract_archived_text(payload.get("content"))
+                    if answer:
+                        finals.append(answer)
         # Match the existing permitted conversation capture, not host-private
         # system/context records or hidden reasoning from the rollout file.
         # Original input is separate from capture for snapshot author binding.
         return {"raw_bytes": text.encode("utf-8"), "source_text": text,
                 "source_uri": uri, "project_roots": roots,
-                "native_input_digest": sha256_bytes(raw),
+                  "native_input_digest": sha256_bytes(raw), "review_finals": finals,
                 "codex_session_origin": metadata["codex_session_origin"],
                 "authored_user_texts": [turn["user"] for turn in turns if turn["user"].strip()],
                 "readability": readability,
@@ -370,8 +386,15 @@ def inspect_native_source(
         captured_bytes = capture_input
     # Filtered host context and assistant-only turns have no permitted dialogue.
     # Preserve unknown-format errors; only skip a fully parsed empty capture.
+    finals = ()
     if client == "codex" and status == "readable" and not text.strip():
         status = "empty_draft"
+        # Keep these as non-authoritative review material only. Do not
+        # interpret a host prompt or a tool trace as the missing request.
+        if not error and exported.get("review_finals"):
+            answers = exported["review_finals"]
+            if not any("<private" in a.lower() or "</private" in a.lower() for a in answers):
+                finals = tuple(answers)
     readable = status == "readable"
     return InspectedSource(
         client, session_id, uri, sha256_bytes(captured_bytes), text, ownership,
@@ -381,7 +404,8 @@ def inspect_native_source(
         authored_user_texts=exported.get("authored_user_texts") if readable else None,
         project_roots=roots,
         capture_config=config,
-        native_input_digest=exported.get("native_input_digest") if readable else None,
+        native_input_digest=exported.get("native_input_digest") if readable or finals else None,
+        review_finals=finals,
         codex_session_origin=exported.get("codex_session_origin") if client == "codex" else None,
         archive_state=exported.get("archive_state") if client in {"cursor", "hermes", "opencode"} else None,
         cursor_cleanup_primary_sha256=exported.get("cursor_cleanup_primary_sha256") if client == "cursor" else None,

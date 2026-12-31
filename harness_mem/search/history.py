@@ -10,7 +10,7 @@ import os
 import re
 
 from harness_mem.adapters.codex.adapter import CodexAdapter
-from harness_mem.adapters.codex_rollout import InvalidRolloutCompression, read_rollout_bytes
+from harness_mem.adapters.codex_rollout import InvalidRolloutCompression, is_compressed_rollout, read_rollout_bytes
 from harness_mem.adapters.parser import parse_codex_archive_jsonl_session
 from harness_mem.adapters.source_inspection import metadata_project_root, structured_roots
 from harness_mem.capture_policy import decide_capture, redact_private_text, source_capture_policy
@@ -35,7 +35,7 @@ def _records(path):
     records = []
     input_calls = set()
     inherited = False
-    with (BytesIO(read_rollout_bytes(path)) if path.suffix.lower() == ".zst" else path.open("rb")) as stream:
+    with (BytesIO(read_rollout_bytes(path)) if is_compressed_rollout(path) else path.open("rb")) as stream:
         for line in stream:
             if not line.strip():
                 continue

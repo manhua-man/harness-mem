@@ -10,7 +10,7 @@ import os
 import sqlite3
 from urllib.parse import parse_qs, urlsplit
 
-from harness_mem.adapters.codex_rollout import read_rollout_bytes
+from harness_mem.adapters.codex_rollout import is_compressed_rollout, read_rollout_bytes
 from harness_mem.adapters.parser import extract_archived_text, render_codex_conversation
 from harness_mem.capture_policy import redact_private_text
 from harness_mem.commands.manual_condition_review import codex_user_span
@@ -107,7 +107,7 @@ def _same_task(record, previous, fragment):
     # Use only the admitted snapshot. Native event metadata proves ownership,
     # but the text we return always comes from the filtered dialogue projection.
     stamps = [(path, record["mtime_ns"], record["size_bytes"])]
-    with (BytesIO(read_rollout_bytes(path)) if path.suffix.lower() == ".zst" else path.open("rb")) as stream:
+    with (BytesIO(read_rollout_bytes(path)) if is_compressed_rollout(path) else path.open("rb")) as stream:
         for line in stream:
             if not line.strip():
                 continue

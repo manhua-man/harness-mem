@@ -17,6 +17,11 @@ from harness_mem.adapters.snapshot import _authored_capture_hashes, _native_clau
 from harness_mem.adapters.source_inspection import InspectedSource, ownership_for, structured_roots
 from harness_mem.adapters.source_metadata import codex_history_start, codex_origin_allows_user_statements
 from harness_mem.capture_policy import redact_private_text
+from harness_mem.commands.claim_integrity import (
+    _align_labels, check_default_scope, check_integrity, check_operation, check_results, correction_of, decision_context,
+    reuse_check,
+)
+from harness_mem.commands import knowledge_points
 from harness_mem.commands.evidence_admission import _native_sqlite_conversation, resolve_repository_evidence_path
 from harness_mem.commands.manual_condition_review import bind_review_evidence
 from harness_mem.commands.note_source import NoteSource, ReviewNeeded, activity_hint, excerpt, prose, show_pair
@@ -39,7 +44,84 @@ _QUALIFIERS = [
 ]
 _NUMBERS = re.compile(r"\d+(?:\.\d+)*%?")
 _BOUNDARY = re.compile(r"[。！？\n]|[.!?](?=\s|$)")
+_RESULT_BOUNDARY = re.compile(r"[。！？\n，,；;]|[.!?](?=\s|$)")
 _CORRECTION = re.compile(r"^\s*(?:actually|correction|instead|change|replace)\b|更正|改成|改为|改用|取消|纠正", re.I)
+_DISCOURSE = re.compile(
+    r"我觉得|我认为|我希望|我想|你应该|我们|你们|这个|那个|这些|那些|"
+    r"而是|不是|但是|还是|或者|然后|所以|因为|可以|应该|需要|请你|不要|以后|今后|一律|统一")
+_EDIT_HOLD = re.compile(
+    r"^(?:我觉得|我想|我希望)?(?:请)?(?:你)?(?:先)?(?:不要|别)(?:修改|改动|编辑|改)"
+    r"(?:我的|我们的|这个|这套|这些)?([\u3400-\u9fffA-Za-z0-9._/-]{3,48}?)(?:吧|了)?[。！! ]*$")
+_REVIEW_FIRST = re.compile(
+    r"(?:审查|评审|核对|分析|审计|检查)[^！？\n]{0,110}?"
+    r"(?:别急着|先别|暂时不要|先不要|暂不)(?:直接)?(?:动|改|修改|编辑)")
+_ACCEPT = re.compile(
+    r"(?:就|那就|确定|决定|可以[，, ]*|好[的啊]?[，, ]*)?(?:按|照|选|采用|采纳|同意|用|定)"
+    r"(?:[定择取了用]|照)?(?:这|那|上面|你|刚才|前面|第|方案|建议|推荐|[A-D1-9])|"
+    r"就这么(?:定|做)|就这样(?:定|做)|(?:按|用)你说的|\b(?:go with|adopt|choose|use the proposed)\b", re.I)
+_UNCERTAIN = re.compile(
+    r"[?？]|是否|要不要|不(?:要|能|用|一定|是|打算|确定|同意|采纳|按|选)|暂不|先不|先别|"
+    r"试试|试用|尝试|考虑一下|再说|待定|未定|可不可以|吗[。！! ]*$|\b(?:try|maybe|not|don't|unsure)\b", re.I)
+_SELECTOR = re.compile(r"(?:第\s*([一二三四五六七八九1-9])\s*[个版项种套条张步案]|"
+                       r"(?:方案|选项|版本|选择?|就用|option)\s*([A-D1-9一二三四五六七八九])(?=[^A-Za-z0-9]|$))", re.I)
+_OPTION = re.compile(r"(?:^|[\n。；;]|(?<=\s))\s*(?:[-*#]+\s*)?"
+                     r"(?:(?:方案|选项|版本|option)\s*|第)?([一二三四五六七八九A-D1-9])"
+                     r"(?:[个版项种套条张步案])?\s*[.．、:：)）](?!\d)", re.I)
+_LIVE_RESULT = re.compile(r"(?:已|刚刚|成功)(?:经|完成|成功)?(?:部署|上线|发布|上传|提交|运行|通过|验证|完成|删除|清理)|"
+                          r"\b(?:already deployed|has been|was deployed|tests passed)\b", re.I)
+
+
+def _option(value):
+    return value.upper().translate(str.maketrans("一二三四五六七八九", "123456789"))
+
+
+def _adopted_scope(review, note, m, statement, text):
+    """A proposal can resolve a reference, never supply the user's assent."""
+    ref = note["adopt"]
+    if (not isinstance(ref, dict) or set(ref) != {"m", "quote"} or type(ref["m"]) is not int
+            or ref["m"] != m - 1 or m < 2 or review.messages[m - 2][1] != "assistant"
+            or not isinstance(ref["quote"], str) or not ref["quote"].strip()):
+        raise ReviewNeeded("请引用用户明确采纳前紧邻的助手方案，核对双方编号及原句。")
+    proposal = review.messages[m - 2][3]
+    excerpt = ref["quote"].strip()
+    if proposal.count(excerpt) != 1 or len(excerpt) < 5 or len(excerpt) > 1600:
+        raise ReviewNeeded("请在紧邻的助手回复中唯一定位被选中的方案原句。")
+    start = proposal.index(excerpt)
+    implicit = not _ACCEPT.search(statement)
+    if implicit:
+        from harness_mem.commands.knowledge_questions import assent_proposals
+        spans = assent_proposals(review.user_voice[m], proposal)
+        if not any(left <= start and start + len(excerpt) <= right for left, right in spans):
+            raise ReviewNeeded("短答不能定位到紧邻回复的明确建议，或仍有多个备选项。", verdict="NOT_APPLICABLE")
+    if _UNCERTAIN.search(statement) or _UNCERTAIN.search(review.user_voice[m]):
+        raise ReviewNeeded("选择不明确，或仍在试用、询问、否定，不能据助手方案推断采纳。", verdict="NOT_APPLICABLE")
+    selected = {_option(a or b) for a, b in _SELECTOR.findall(statement)}
+    options = [] if implicit else list(_OPTION.finditer(proposal))
+    if options:
+        indexes = [i for i, option in enumerate(options) if option.start() <= start]
+        if not indexes:
+            raise ReviewNeeded("引文没有落在所选方案内。")
+        i = indexes[-1]
+        label = _option(options[i][1])
+        end = options[i + 1].start() if i + 1 < len(options) else len(proposal)
+        if (len(options) > 1 and not selected or selected and selected != {label}
+                or start + len(excerpt) > end or sum(_option(o[1]) == label for o in options) != 1):
+            raise ReviewNeeded("选项不唯一或引文与用户所选版本不一致。", verdict="CONTRADICTED")
+        proposal = proposal[options[i].end():end]
+        excerpt = ref["quote"].strip()[max(0, options[i].end() - start):].strip()
+    elif selected:
+        raise ReviewNeeded("找不到与版本对应的选项标识，请回查上下文。")
+    if not excerpt or excerpt not in proposal:
+        raise ReviewNeeded("引文未包含选项正文。")
+    scope = decision_context(proposal, excerpt)
+    if (_LIVE_RESULT.search(text + " " + note["title"] + " " + scope)
+            or re.search(r"还是|或者|二选一|待选择|\bor\b", scope, re.I)):
+        raise ReviewNeeded("方案采纳不能证明执行结果，或该段仍有多个备选项。", verdict="NOT_APPLICABLE")
+    if len(_terms(scope) & _terms(text)) < 2:
+        raise ReviewNeeded("没有保留所选方案可核对的具体内容。")
+    # Drop only the pointer, not a limit, exception or version in the proposal.
+    pointer = "" if implicit else _SELECTOR.sub("", statement)
+    return re.sub(r"^(?:我(?:的)?)?(?:建议|推荐)", "", scope.strip(" *")) + "。" + pointer
 
 
 def _terms(text):
@@ -51,15 +133,15 @@ def _terms(text):
     return words
 
 
-def _sentence(body, quote):
+def _sentence(body, quote, boundary=_BOUNDARY):
     start = body.index(quote)
     end = start + len(quote)
-    before = _BOUNDARY.split(body[:start])[-1]
-    after = "" if _BOUNDARY.search(quote[-1:]) else _BOUNDARY.split(body[end:], 1)[0]
+    before = boundary.split(body[:start])[-1]
+    after = "" if boundary.search(quote[-1:]) else boundary.split(body[end:], 1)[0]
     return before + quote + after
 
 
-def _check_claim(source, text, refs, review):
+def _check_claim(source, text, refs, review, *, title=None):
     claims = [item for item in review["evidence"] if item["target"] == "claim"]
     evidence = " ".join(" ".join(item["quote"].split()) for item in claims)
     if text not in evidence:
@@ -69,12 +151,14 @@ def _check_claim(source, text, refs, review):
             return re.findall(r"[a-zA-Z0-9_-]+|[\u3400-\u9fff]", value.casefold())
         original, rewritten = words(evidence), words(text)
         if 4 <= len(original) == len(rewritten) and sum(a != b for a, b in zip(original, rewritten)) == 1:
-            raise ReviewNeeded("正文改动了原句中的单个取值，请核对最新决定。")
+            raise ReviewNeeded("正文改动了原句中的单个取值，请核对最新决定。", verdict="CONTRADICTED")
         if not _terms(text).intersection(_terms(evidence)):
             raise ReviewNeeded("正文与所引原话没有可核对的共同内容。请补充依据或调整正文。")
-        if re.search(r"用户(?:已)?(?:同意|批准|决定|授权|确认)|\buser (?:approved|authorized|decided)\b", text, re.I):
-            if not any(ref["kind"] == "user_statement" for ref in refs):
-                raise ReviewNeeded("助手记述不能代替用户授权。")
+    if text not in evidence or title is not None:
+        attribution = r"用户(?:已)?(?:同意|批准|决定|授权|确认)|\buser (?:approved|authorized|decided)\b"
+        if (not any(ref["kind"] == "user_statement" for ref in refs)
+                and re.search(attribution, (title or "") + " " + text, re.I)):
+            raise ReviewNeeded("助手记述不能代替用户授权。")
     contexts = []
     user_claims = []
     for item in claims:
@@ -94,11 +178,24 @@ def _check_claim(source, text, refs, review):
             continue
         index, role = ref["exchange_index"], ref["role"]
         body = source.bodies[index, role, item["message_index"]]
-        contexts.append(_sentence(body, quote))
+        contexts.append(decision_context(body, quote) if title is not None and role == "user"
+                        else _sentence(body, quote))
         if role == "user":
             user_claims.append((index, quote))
     context = " ".join(contexts)
-    if any(bool(pattern.search(context)) != bool(pattern.search(text)) for pattern in _QUALIFIERS):
+    if title is not None:
+        observed = []
+        if review["operations"]:
+            pairs = {call["call_id"]: (call, result) for call, result in source.pairs}
+            for operation in review["operations"]:
+                call, result = pairs[operation["call_id"]]
+                check_operation(operation["phrase"], call, result)
+                observed.append((operation["phrase"], call["text"],
+                                 _sentence(result["text"], operation["result_quote"], _RESULT_BOUNDARY)))
+        check_integrity(title, text, contexts, project=source.job.project_name)
+        if observed:
+            check_results(text, observed)
+    elif any(bool(pattern.search(context)) != bool(pattern.search(text)) for pattern in _QUALIFIERS):
         raise ReviewNeeded("请核对正文中的否定、限制条件或待定状态。")
     if set(_NUMBERS.findall(context)) != set(_NUMBERS.findall(text)):
         raise ReviewNeeded("请核对条件中的数值、版本或期限。")
@@ -217,7 +314,18 @@ def _tool_trace(native, job):
     path = path_from_local_file_uri(native.source_uri)
     if any(_is_link_or_reparse(p) for p in (path, *path.parents)):
         raise ReviewNeeded("工具记录路径不可核实。")
-    _activity(job, path)
+    def check_activity():
+        try:
+            _activity(job, path)
+        except ValueError:
+            # An open link may survive archiving both endpoints. A read still
+            # needs fresh, independent archive and writer checks at each end.
+            from harness_mem.adapters.archives import codex_archives
+            if (native.record.get("source_kind") != "codex-archive"
+                    or codex_archives(native.adapter).get(path) != native.session_id):
+                raise
+
+    check_activity()
     raw = path.read_bytes()
     if sha256(raw).hexdigest() != native.native_input_digest:
         raise ReviewNeeded("原生工具记录已变化，请重新打开会话。")
@@ -240,7 +348,7 @@ def _tool_trace(native, job):
             if kind in {"task_complete", "turn_aborted"}:
                 break
     records = _tool_records(numbered, private_tags=native.capture_config.capture_private_tags)
-    _activity(job, path)
+    check_activity()
     return {"status": "available", "records": records, "native_sha256": native.native_input_digest}
 
 
@@ -256,6 +364,10 @@ class Review(NoteSource):
             return _conversation(self.native)
         except (TypeError, KeyError, AttributeError, ValueError) as error:
             raise ReviewNeeded("无法核实会话发言及其角色。") from error
+
+    @cached_property
+    def user_voice(self):
+        return knowledge_points.user_voice(self)
 
     @cached_property
     def bodies(self):
@@ -295,9 +407,16 @@ class Review(NoteSource):
                 "more": offset + 8 if len(rows) > offset + 8 else None}
 
     def validate_packet(self, item, owner):
-        """Locate a temporary anchor. Semantic support and recency are reviewed by the author."""
+        """Require a durable decision or corroborated fact, even on direct save."""
+        self.decision_anchors = []
         text = prose(item.get("text"), "text")
         quote = item.get("quote", item["text"].strip())
+        if "adopt" in item and ("m" not in item or "quote" not in item or not isinstance(quote, str)
+                                or owner != self.job.project_name):
+            raise ReviewNeeded("采纳上文时请明确给出本项目用户原话的 m 和 quote。")
+        if self.native.review_finals:
+            if not isinstance(quote, dict) or not quote.get("file"):
+                raise ReviewNeeded("仅有助手终答，不能推断用户意图。请用项目文件独立核验，或不晋升。")
         if not isinstance(quote, str):
             if "m" in item:
                 raise ReviewNeeded("m 只与单段文字引文配合使用。")
@@ -312,25 +431,89 @@ class Review(NoteSource):
             raise ReviewNeeded("请提供原话和有效发言编号。")
         hits = {i: role for i, (_, role, _, body) in enumerate(self.messages, 1)
                 if (key in clean(body) if number else quote in body)}
+        if "adopt" in item and number not in hits:
+            raise ReviewNeeded("采纳语句与所给用户发言编号不一致。")
         if number not in hits:
             if len(hits) != 1:
                 raise ReviewNeeded("原话缺失或有多处，请核对发言编号和原句。", matches=len(hits))
             number, = hits
-        return self._attribution(text, hits[number])
+        if self.messages[number - 1][3].count(quote) > 1:
+            raise ReviewNeeded("本段中有多处相同引文，请补充上下文。")
+        return self._check_decision(item, text, [(number, quote)])
 
-    def _attribution(self, text, role):
+    def _check_decision(self, item, text, anchors):
+        """Check the complete cited user messages and the final state, not just a short match."""
         if not codex_origin_allows_user_statements(self.native.codex_session_origin):
-            if re.search(r"用户(?:已|明确)?(?:要求|决定|偏好|确认|授权|同意|批准)|明确要求|\buser (?:approved|decided|requested)\b", text, re.I):
-                raise ReviewNeeded("委派或未知来源不能证明用户决定。")
-            if role == "user":
-                return {"text": text, "source": {"kind": "task_instruction"}}
-        if role == "assistant":
-            if re.search(r"用户(?:已|明确)?(?:批准|同意|授权|确认)|\buser (?:approved|authorized)\b", text, re.I):
-                raise ReviewNeeded("助手记述不能代替用户授权。")
-            if not text.startswith("助手当时记述（未独立核实）"):
-                text = "助手当时记述（未独立核实） " + text
-            return {"text": text, "source": dict(kind="source_report", speaker=role, scope="account_only")}
-        return {"text": text, "source": dict(kind="user_statement", speaker=role)}
+            raise ReviewNeeded("派工或未知来源不构成用户决定，请核实项目文件或工具结果。")
+        if any(self.messages[n - 1][1] != "user" for n, _ in anchors):
+            raise ReviewNeeded("助手报告不能单独晋升，请核对用户决定、项目文件或成对的工具记录。")
+        bodies = [self.user_voice[n].strip() for n, _ in anchors]
+        for body, (_, quote) in zip(bodies, anchors):
+            if quote not in body and knowledge_points._clean(quote) not in knowledge_points._clean(body):
+                raise ReviewNeeded("引文来自粘贴材料、转述或遮蔽内容，不能证明用户采纳。请核对本人新写的决定。",
+                                   verdict="NOT_APPLICABLE")
+        if any(body.startswith(("<system_notification>", "<task-notification>", "<teammate-message",
+                               "This session is being continued from a previous conversation"))
+               or "<system_notification>" in body for body in bodies):
+            raise ReviewNeeded("宿主通知和接续摘要不能用作用户决定。")
+        contexts = [decision_context(body, q) for body, (_, q) in zip(bodies, anchors)]
+        if "adopt" in item:
+            contexts = [_adopted_scope(self, item, anchors[0][0], contexts[0], text)]
+        if re.fullmatch(r"(?:可以|继续|好[的]?|同意|是[的]?|确认|收到|行|ok|yes|thanks|go ahead)[.。！! ]*",
+                        " ".join(contexts), re.I):
+            raise ReviewNeeded("孤立确认或疑问不构成可独立使用的决定，请补充上下文或跳过。")
+        check_default_scope(text, contexts)
+        if len(anchors) == 1 and (hold := _EDIT_HOLD.fullmatch(contexts[0])):
+            # A short follow-up may repeat an earlier review-only instruction
+            # without repeating its time limit. Use the nearest mention of the
+            # same object, never the draft's title or an assistant's summary.
+            subject = hold[1]
+            earlier = (value for m, value in reversed(self.user_voice.items())
+                       if m < anchors[0][0] and subject in value)
+            prior = next(earlier, "")
+            if any(subject in _BOUNDARY.split(prior[:pause.start()])[-1][-32:] + pause.group()
+                   for pause in _REVIEW_FIRST.finditer(prior)):
+                raise ReviewNeeded("前文要求先审查同一对象并暂缓修改。若另有长期规则，请引用其适用依据。",
+                                   verdict="NOT_APPLICABLE")
+        check_integrity(item["title"], text, contexts, project=self.job.project_name)
+        verbatim = any(text in " ".join(body.split()) for body in bodies)
+        if not verbatim:
+            if not (isinstance(item.get("why"), str) and item["why"].strip()):
+                raise ReviewNeeded("概括用户决定时请用 why 说明将来在什么场景会用到它。")
+            quotes = " ".join(q for _, q in anchors)
+            if "adopt" in item:
+                quotes += " " + item["adopt"]["quote"]
+            if not _terms(_align_labels(text, quotes)).intersection(_terms(_align_labels(quotes, text))):
+                raise ReviewNeeded("正文与引文没有可核实的共同内容。")
+        if verbatim and not any(" ".join(q.split()) in text or text in " ".join(q.split())
+                                for _, q in anchors):
+            raise ReviewNeeded("正文和所引原话不是同一个决定。")
+        self._check_recency(anchors, contexts)
+        self.decision_anchors = list(anchors)
+        previous = ""
+        if len(anchors) == 1 and anchors[0][1] in bodies[0]:
+            prefix = bodies[0].split(anchors[0][1], 1)[0]
+            previous = next((s.strip() for s in reversed(_BOUNDARY.split(prefix)[:-1]) if s.strip()), "")
+        return {"text": text, "source": dict(kind="user_statement", speaker="user"),
+                "previous_sentence": previous, "reuse_check": reuse_check(item["title"], text, contexts)}
+
+    def _check_recency(self, anchors, contexts):
+        # A newer, unrelated quote must not shield an earlier, superseded decision.
+        for (n, _), sentence in zip(anchors, contexts):
+            # Shared conjunctions or requests alone do not identify what was changed.
+            topics = _terms(_DISCOURSE.sub(" ", sentence))
+            next_user = True
+            for number, body in self.user_voice.items():
+                if number <= n or not body.strip():
+                    continue
+                adjacent, next_user = next_user, False
+                if body.strip() == sentence:
+                    continue
+                similar = (10 <= len(sentence) <= 2000 and .75 * len(sentence) <= len(body) <= 1.25 * len(sentence)
+                           and sentence not in body and SequenceMatcher(None, sentence, body).ratio() >= .85)
+                if similar or correction_of(body, topics, adjacent, sentence):
+                    raise ReviewNeeded("后文可能已更正此决定，请核对并引用最终决定。",
+                                       correction=number, verdict="CONTRADICTED")
 
     def validate(self, item, owner, *, packet=False):
         text = prose(item.get("text"), "text")
@@ -354,13 +537,30 @@ class Review(NoteSource):
                     native=self.tool_trace if review["operations"] else None, client=self.job.client)
             except ValueError as error:
                 raise ReviewNeeded("请核对文件内容、工具调用类型、结果与正文中对应的表述。") from error
-        if packet and basis in {"source_report", "user_statement"} and not review["operations"]:
-            return self._attribution(text, "assistant" if basis == "source_report" else "user")
-        _check_claim(self, text, refs, review)
+        if packet and basis in {"source_report", "user_statement"}:
+            anchors = []
+            for evidence in review["evidence"]:
+                if evidence["target"] == "claim":
+                    ref = refs[evidence["ref"] - 1]
+                    key = ref["exchange_index"], ref["role"], evidence["message_index"]
+                    n = next(i for i, msg in enumerate(self.messages, 1) if msg[:3] == key)
+                    anchors.append((n, evidence["quote"]))
+            if not review["operations"]:
+                return self._check_decision(item, text, anchors)
+            if basis == "user_statement":
+                self._check_decision(item, text, anchors)
+            else:
+                self._check_recency(anchors, [_sentence(self.messages[n - 1][3], q) for n, q in anchors])
+        _check_claim(self, text, refs, review, title=item["title"] if packet else None)
         source = {"kind": basis}
         if basis == "source_report":
             source.update(speaker="assistant", scope="account_only")
             text = "助手当时记述（未独立核实） " + text
         elif basis == "user_statement":
             source.update(speaker="user")
-        return {"text": text, "source": source}
+        result = {"text": text, "source": source}
+        if packet and basis == "repository":
+            result["evidence_root"] = self.job.project_root
+            result["file_dependencies"] = [{"path": ref["locator"], "sha256": ref["content_sha256"]}
+                                           for ref in refs if ref["kind"] == "repository"]
+        return result

@@ -230,6 +230,7 @@ def test_one_save_binds_conditions_and_uses_no_draft_or_question_replay(archive,
     assert not d.save(page, [missing])["success"]
     assert not d.save(page, [note], decisions=[])["success"]
     assert "legacy_review" not in Distill().open(batch_id=page["batch_id"])
+    assert d.review(page, [note])["ready"]
     result = d.save(page, [note], session_notes=[ONCE])
     assert result["readback_verified"] and result["knowledge_changes"][0]["statement"] == RULE
     assert ONCE in Path(result["note"]["path"]).read_text(encoding="utf-8")
@@ -240,11 +241,13 @@ def test_one_save_binds_conditions_and_uses_no_draft_or_question_replay(archive,
 
 def test_long_last_message_does_not_break_the_receipt_after_commit(archive):
     path, _ = archive
-    request = "Opening " + "x" * 2300 + " closing request."
+    request = "Opening " + "rehearsal " * 230 + " closing request."
     _rewrite(path, _write(path), _message("user", request), _message("assistant", "OK."))
     d = Distill()
     page = _open(d)
     outcome = "The long request only concerns this rehearsal."
+    assert not d.save(page, [], outcome=outcome)["success"]
+    assert not d.chunk(page)["audit"]["pending_chars"]
     result = d.save(page, [], outcome=outcome)
     assert result["success"] and not result["knowledge_changes"], result
     assert result["note"] is None

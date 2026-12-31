@@ -36,7 +36,8 @@ def _message(role, text):
 
 def test_manual_save_does_not_load_dream_or_automatic_execution(archive):
     path, _ = archive
-    _write(path)
+    policy = "Retain a receipt for every batch."
+    _rewrite(path, _write(path), _message("user", policy))
     # Other tests import workers at collection time. Check the actual host path
     # in a clean process, including the first callback through the MCP facade.
     subprocess.run([sys.executable, "-c", """
@@ -45,11 +46,12 @@ from harness_mem.distill import Distill
 d = Distill()
 rows = d.sessions(clients=["codex"], archived_only=True)["sessions"]
 page = d.open(sessions=rows, archived_only=True)
+assert d.review(page, [{"title": "Batch policy", "text": sys.argv[1]}])["ready"]
 result = d.save(page, [{"title": "Batch policy", "text": sys.argv[1]}])
 assert result["readback_verified"], result
 assert not {"harness_mem.commands.dream", "harness_mem.commands.dream_assimilation",
             "harness_mem.autonomous.worker", "harness_mem.autonomous.provider"} & sys.modules.keys()
-""", REPORT], cwd=Path(__file__).resolve().parents[2], check=True)
+""", policy], cwd=Path(__file__).resolve().parents[2], check=True)
 
 
 def test_short_notes_resolve_earlier_messages_and_paired_tool_records(archive, monkeypatch):
@@ -78,6 +80,7 @@ def test_short_notes_resolve_earlier_messages_and_paired_tool_records(archive, m
         return search(*args, **kwargs)
 
     monkeypatch.setattr(search_api, "search", record_search)
+    assert Distill().review(page["page"], [note])["ready"]
     result = Distill().save(page["page"], [note])
     assert not reads  # Ordinary retrieval is exercised separately below.
     assert result["success"] and result["readback_verified"], result
@@ -116,6 +119,7 @@ def test_ambiguous_words_and_unrelated_heuristics(archive):
     assert conflict["issues"][0]["matches"] == 2
     assert len(d.find(page, decision)["matches"]) == 2
     note["quote"] = {"user": decision, "for": "only if the user approves"}
+    assert d.review(page, [note])["ready"]
     result = d.save(page, [note])
     assert result["success"] and result["knowledge_changes"][0]["statement"] == decision, result
     assert result["knowledge_changes"][0]["source"] == {"kind": "user_statement", "speaker": "user"}
@@ -160,6 +164,7 @@ def test_final_items_and_session_only_remarks_take_one_submission(archive):
     d = Distill()
     p = _open(d)
     notes = [{"title": "Cancellation", "text": rule}]
+    assert Distill().review(p, notes)["ready"]
     result = Distill().save(p, notes, session_notes=[once])
     assert result["success"] and result["readback_verified"], result
     assert [r["statement"] for r in result["knowledge_changes"]] == [rule]
@@ -261,11 +266,14 @@ def test_current_version_selection_and_confirmation(archive):
     raw = _rewrite(path, _write(path), _message("user", blue), _message("assistant", "Understood."))
     d = Distill()
     note = {"title": "Default dashboard color", "text": blue, "quote": blue}
-    first = d.save(_open(d), [note])
+    initial = _open(d)
+    assert d.review(initial, [note])["ready"]
+    first = d.save(initial, [note])
     assert first["readback_verified"], first
     raw = _rewrite(path, raw, _message("user", "Thanks!"), _message("assistant", "Welcome."))
     page = _open(d)
     assert blue in str(page["related"]), page
+    assert d.review(page, [note])["ready"]
     confirmed = d.save(page, [note])
     assert confirmed["success"] and not confirmed["knowledge_changes"], confirmed
     assert confirmed["saved"] == 0 and confirmed["confirmed"] == 1
@@ -277,6 +285,7 @@ def test_current_version_selection_and_confirmation(archive):
     old, = issue["existing"]
     assert old["statement"] == blue
     note.update(replace=old["choice"], why="New user choice for the dashboard only.")
+    assert d.review(page, [note])["ready"]
     result = d.save(page, [note])
     assert result["success"] and result["removed_count"] == 1, result
     assert result["knowledge_changes"][0]["statement"] == green
@@ -288,14 +297,17 @@ def test_current_version_selection_and_confirmation(archive):
 
 def test_reading_page_cannot_cross_batches_and_literal_note_needs_no_quote(archive):
     path, _ = archive
-    _write(path)
+    policy = "Retain a receipt for every batch."
+    _rewrite(path, _write(path), _message("user", policy))
     d = Distill()
     page = _open(d)
     with pytest.raises(ValueError, match="不属于"):
         d.save(page["page"].replace(page["batch_id"], "another"), [])
     assert not (d.data_dir / "transcript_ledger.sqlite").exists()
-    result = d.save(page, [{"title": "Separate batch receipts", "text": REPORT}])
-    assert result["success"] and REPORT in str(result["knowledge_changes"]), result
+    assert d.save(page, [{"title": "Separate batch receipts", "text": REPORT}])["error"] == "needs_review"
+    assert d.review(page, [{"title": "Separate batch receipts", "text": policy}])["ready"]
+    result = d.save(page, [{"title": "Separate batch receipts", "text": policy}])
+    assert result["success"] and policy in str(result["knowledge_changes"]), result
     assert len(_pure_entries(d.data_dir)) == 1
 
 
@@ -325,7 +337,7 @@ def test_matching_tool_results_do_not_select_an_arbitrary_call(archive):
              {"type": "response_item", "payload": {"type": "function_call", "name": "inspect",
                                                     "call_id": "2", "arguments": "Second receipt"}},
              {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "2",
-                                                    "output": "Local result"}})
+                                                    "output": "Local result: " + REPORT}})
     d = Distill()
     page = _open(d)
     op = {"result": "Local result"}
@@ -333,6 +345,7 @@ def test_matching_tool_results_do_not_select_an_arbitrary_call(archive):
     issue, = d.save(page, [note])["issues"]
     assert issue["matches"] == 2
     op["choice"] = next(row["choice"] for row in issue["calls"] if row["call"] == "Second receipt")
+    assert d.review(page, [note])["ready"]
     assert d.save(page, [note])["readback_verified"]
 
 
@@ -342,7 +355,9 @@ def test_changed_condition_is_not_confirmed_by_similarity(archive):
     after = before.replace("30 days", "60 days")
     raw = _rewrite(path, _write(path), _message("user", before), _message("assistant", "OK."))
     d = Distill()
-    assert d.save(_open(d), [{"title": "Receipt retention", "text": before}])["success"]
+    initial = _open(d)
+    assert d.review(initial, [{"title": "Receipt retention", "text": before}])["ready"]
+    assert d.save(initial, [{"title": "Receipt retention", "text": before}])["success"]
     _rewrite(path, raw, _message("user", after), _message("assistant", "OK."))
     page = _open(d)
     candidate = {"title": "Different export title", "text": after}
@@ -351,6 +366,7 @@ def test_changed_condition_is_not_confirmed_by_similarity(archive):
     result = d.save(page, [dict(candidate, confirm=old["choice"])])
     assert result["error"] == "needs_review" and before in str(result["issues"])
     assert after not in str(d.find(page, "export", where="knowledge")["matches"])
+    assert d.review(page, [dict(candidate, replace=old["choice"])])["ready"]
     result = d.save(page, [dict(candidate, replace=old["choice"])])
     assert result["removed_count"] == 1 and result["knowledge_changes"][0]["statement"] == after
 
@@ -372,6 +388,7 @@ def test_claim_digest_covers_stored_text_and_quote_keeps_original_spacing(archiv
     assert d.find(page, original)["matches"] == [{"user": original}]
     wrong_quote = {"title": "Archive scope", "text": canonical, "quote": canonical}
     assert d.save(page, [wrong_quote])["error"] == "needs_review"
+    assert d.review(page, [{"title": "Archive scope", "text": original}])["ready"]
     result = d.save(page, [{"title": "Archive scope", "text": original}])
     assert result["success"] and result["knowledge_changes"][0]["statement"] == canonical, result
     entry, = _pure_entries(d.data_dir)
@@ -399,6 +416,7 @@ def test_realtime_input_is_not_duplicated_by_transcript_or_confused_with_assista
         assert not d.find(page, quote)["matches"]
         assert d.save(page, [{"title": "Voice", "text": quote}])["error"] == "needs_review"
     assert d.find(page, decision)["matches"] == [{"user": decision}]
+    assert d.review(page, [{"title": "Voice continuity", "text": decision}])["ready"]
     result = d.save(page, [{"title": "Voice continuity", "text": decision}])
     assert result["readback_verified"] and result["knowledge_changes"][0]["statement"] == decision
     assert result["knowledge_changes"][0]["source"] == {"kind": "user_statement", "speaker": "user"}
@@ -442,5 +460,6 @@ def test_tool_check_retries_after_host_activity_index_is_repaired(archive):
     with closing(sqlite3.connect(db)) as conn, conn:
         conn.execute("ALTER TABLE unavailable RENAME TO thread_spawn_edges")
     assert Distill().open(batch_id=page["batch_id"])["page"] == page["page"]
+    assert agent.review(page, [note])["ready"]
     assert agent.save(page, [note])["readback_verified"]
     assert len(_pure_entries(agent.data_dir)) == 1

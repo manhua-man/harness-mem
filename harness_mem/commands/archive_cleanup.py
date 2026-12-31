@@ -11,8 +11,9 @@ from harness_mem.adapters.codex import archive_cleanup as codex
 from harness_mem.adapters.cursor import archive_cleanup as cursor
 from harness_mem.adapters.hermes import archive_cleanup as hermes
 from harness_mem.commands.archive_journal import Authorization, Retain, require
+from harness_mem.commands import knowledge_writer
 from harness_mem.commands.knowledge_progress import (
-    FILE, check, digest, exists, members, note_path, paused, progress, scope,
+    FILE, check, digest, exists, members, note_path, paused, progress, review_pending, scope,
 )
 
 # OpenCode's native event writer can acknowledge a concurrent unarchive after
@@ -42,6 +43,8 @@ def _eligible(root, db, batch, row):
     proof = json.loads(row["receipt"])
     require(not proof.get("legacy_job") and not proof.get("pending") and not proof.get("conflicts"),
             "review_incomplete")
+    require(not review_pending(proof), "review_incomplete")
+    require(knowledge_writer.can_cleanup(root, proof["bindings"]), "knowledge_evidence_changed")
     require(row["client"] in _HANDLERS, "host_retained")
     grant = db.execute("SELECT * FROM cleanup WHERE job=? AND client=?", (row["job"], row["client"])).fetchone()
     require(grant is not None, "archive_not_proven")

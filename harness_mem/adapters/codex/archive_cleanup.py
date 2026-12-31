@@ -71,6 +71,8 @@ def capture(native):
     with connection(_home() / "state_5.sqlite") as db:
         _attach(db, readonly=True)
         details = _detail(db, sid)
+        require(codex_archives(CodexAdapter(None), cleanup_sid=sid).get(path) == sid,
+                "codex_archive_not_unique")
     return dict(name=path.name, location=digest(str(path)), sid=sid, stamp=stamp, details=details)
 
 
@@ -101,7 +103,8 @@ def delete(item, auth):
         _attach(db)
         auth.attach(db)
         db.execute("BEGIN IMMEDIATE")
-        require(_detail(db, sid) == item["details"] and codex_archives(CodexAdapter(None)).get(path) == sid
+        require(_detail(db, sid) == item["details"]
+                and codex_archives(CodexAdapter(None), cleanup_sid=sid).get(path) == sid
                 and not os.path.lexists(claim) and file_stamp(path) == item["stamp"], "codex_source_changed")
         path.rename(claim)
         require(file_stamp(claim) == item["stamp"], "codex_claim_changed")
@@ -162,7 +165,8 @@ def finish(item, auth):
                     "codex_delete_unverified")
         require(not os.path.lexists(path) and not any(
             p for folder in ("sessions", "archived_sessions")
-            for p in (_home() / folder).rglob(f"rollout-*{sid}.jsonl*")), "codex_reappeared")
+            for pattern in (f"rollout-*{sid}.jsonl*", f"rollout-*{sid}_*.jsonl*")
+            for p in (_home() / folder).rglob(pattern)), "codex_reappeared")
         _remove_index_entry(sid, auth.token)
         claim = _claim(path, auth)
         if os.path.lexists(claim):

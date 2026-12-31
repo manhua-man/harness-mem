@@ -13,8 +13,10 @@ import os
 import re
 import sqlite3
 import sys
+from collections.abc import Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 from typing import Any, Iterator
@@ -31,6 +33,44 @@ PREFIX_SQL = (
 
 class CursorHistoryError(ValueError):
     """Explicit unsupported, unreadable, or incomplete native source."""
+
+
+def _bubble_keys(session_id: str, headers: list, rows: Iterable[tuple[str, dict]]) -> list[str]:
+    """Use the full suffix, including branch IDs. Headerless branches need a verifiable timeline."""
+    prefix = f"bubbleId:{session_id}:"
+    order = [row.get("bubbleId") if isinstance(row, dict) else None for row in headers]
+    if any(not isinstance(value, str) or not value for value in order):
+        raise CursorHistoryError("cursor_sqlite_unsupported_headers")
+    if len(set(order)) != len(order):
+        raise CursorHistoryError("cursor_sqlite_duplicate_bubble")
+    stamps = {}
+    for key, bubble in rows:
+        identity = key[len(prefix):]
+        if (not key.startswith(prefix) or not all(identity.split(":"))
+                or bubble.get("bubbleId") != identity):
+            raise CursorHistoryError("cursor_sqlite_bubble_identity_mismatch")
+        if key in stamps:
+            raise CursorHistoryError("cursor_sqlite_duplicate_bubble")
+        stamps[key] = bubble.get("createdAt")
+    keys = [prefix + value for value in order]
+    listed = set(keys)
+    if not listed.issubset(stamps):
+        raise CursorHistoryError("cursor_sqlite_incomplete_bubbles")
+    if len(keys) == len(stamps):
+        return keys
+    if not any(":" in key[len(prefix):] for key in stamps):
+        return keys + sorted(stamps.keys() - listed)
+
+    # Branch-local counters repeat, and sorting keys can put a correction before
+    # its request. Use only unambiguous native UTC times consistent with headers.
+    try:
+        times = {key: datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ") for key, value in stamps.items()}
+    except (TypeError, ValueError) as exc:
+        raise CursorHistoryError("cursor_sqlite_ambiguous_order") from exc
+    ordered = sorted(times, key=times.__getitem__)
+    if len(set(times.values())) != len(times) or [key for key in ordered if key in listed] != keys:
+        raise CursorHistoryError("cursor_sqlite_ambiguous_order")
+    return ordered
 
 
 def cursor_export_messages(raw: bytes, session_id: str) -> list[dict[str, str]]:
@@ -60,22 +100,9 @@ def cursor_export_messages(raw: bytes, session_id: str) -> list[dict[str, str]]:
     headers = composer.get("fullConversationHeadersOnly")
     if not isinstance(headers, list):
         raise CursorHistoryError("cursor_sqlite_unsupported_headers")
-    order = [row.get("bubbleId") if isinstance(row, dict) else None for row in headers]
-    if (any(not isinstance(value, str) or not value or ":" in value for value in order)
-            or len(set(order)) != len(order)):
-        raise CursorHistoryError("cursor_sqlite_unsupported_headers")
-    prefix = f"bubbleId:{session_id}:"
-    if any(not key.startswith(prefix) for key in values):
-        raise CursorHistoryError("cursor_sqlite_bubble_identity_mismatch")
-    keys = [prefix + str(value) for value in order]
-    if not set(keys).issubset(values):
-        raise CursorHistoryError("cursor_sqlite_incomplete_bubbles")
-    keys.extend(sorted(set(values) - set(keys)))
     messages = []
-    for key in keys:
+    for key in _bubble_keys(session_id, headers, values.items()):
         bubble = values[key]
-        if bubble.get("bubbleId") != key[len(prefix):]:
-            raise CursorHistoryError("cursor_sqlite_bubble_identity_mismatch")
         native_type, role = bubble.get("type"), bubble.get("role")
         native_role = {1: "user", 2: "assistant"}.get(native_type) if type(native_type) is int else None
         if (role is not None and role not in {"user", "assistant", "tool", "system"}
@@ -449,26 +476,16 @@ def enumerate_source_records(
                         or composer.get("composerId") != session_id
                         or not isinstance(headers, list)):
                     raise CursorHistoryError("cursor_sqlite_unsupported_composer")
-                ids = [h.get("bubbleId") if isinstance(h, dict) else None for h in headers]
-                if any(not isinstance(i, str) or not i or ":" in i for i in ids):
-                    raise CursorHistoryError("cursor_sqlite_unsupported_headers")
-                if len(set(ids)) != len(ids):
-                    raise CursorHistoryError("cursor_sqlite_duplicate_bubble")
-                bubbles = prefix_rows(connection, f"bubbleId:{session_id}:")
-                found = {k.rsplit(":", 1)[1] for k, _ in bubbles}
-                if not set(ids).issubset(found) or len(found) != len(bubbles):
-                    raise CursorHistoryError("cursor_sqlite_incomplete_bubbles")
-                # Include unlisted bubbles too; never truncate to visible headers.
-                for bubble_key, bubble_value in bubbles:
-                    bubble = _object(bubble_value)
-                    if bubble.get("bubbleId") != bubble_key.rsplit(":", 1)[1]:
-                        raise CursorHistoryError("cursor_sqlite_bubble_identity_mismatch")
+                prefix = f"bubbleId:{session_id}:"
+                bubbles = prefix_rows(connection, prefix)
+                keys = _bubble_keys(session_id, headers, ((k, _object(v)) for k, v in bubbles))
                 raw = cursor_transcript_bytes([(key, value), *bubbles])
                 archive_state = archive_states.get(session_id, "unknown")
                 if "isArchived" in composer and composer["isArchived"] is not True and archive_state == "archived":
                     archive_state = "unknown"
                 cleanup_primary_sha256 = None
-                if selected_read and archive_state == "archived":
+                # The cleanup contract covers flat bubble IDs only.
+                if selected_read and archive_state == "archived" and not any(":" in k[len(prefix):] for k in keys):
                     from harness_mem.adapters.cursor.sqlite_cleanup import CursorCleanupBlocked, capture_primary_witness
                     try:
                         cleanup_primary_sha256 = capture_primary_witness(connection, session_id)

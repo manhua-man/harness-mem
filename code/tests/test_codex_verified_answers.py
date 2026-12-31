@@ -60,6 +60,7 @@ def test_codex_answer_source_reopens_as_user_evidence(archive, tmp_path):
     note = {"title": "Release verification", "text": answer}
     assert agent.save(packet, [dict(note, quote={"assistant": answer})])["error"] == "needs_review"
     reopened = Distill(agent.data_dir).open(batch_id=packet["batch_id"])
+    assert agent.review(reopened, [dict(note, quote={"user": answer})])["ready"]
     saved = agent.save(reopened, [dict(note, quote={"user": answer})])
     assert saved["readback_verified"]
     change, = saved["knowledge_changes"]

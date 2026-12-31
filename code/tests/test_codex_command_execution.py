@@ -24,7 +24,7 @@ def test_find_save_and_reopen_same_line_command_results(archive):
     path, _ = archive
     report = "The tests passed and the ribbon completed at 98.5%."
     output = "test result: ok. 24 passed; 0 failed\r\n"
-    probe = '{"pull":0.985,"progress":100,"phase":"solved"}'
+    probe = '{"ribbon":{"completed_ratio":0.985,"progress":100,"phase":"solved"}}'
     raw = _write(path, delegated=True)
     first = len(raw.splitlines()) + 1
     _rewrite(path, raw, _event("exec-tests", output),
@@ -51,6 +51,7 @@ def test_find_save_and_reopen_same_line_command_results(archive):
     op["choice"] = probe_row["choice"]
     assert d.save(page, [note])["error"] == "needs_review"
     op["choice"] = test["choice"]
+    assert Distill().review(page, [note])["ready"]
     result = Distill().save(page, [note])
     assert result["success"] and result["readback_verified"], result
     assert Distill().save(page, [note])["idempotent_replay"]

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 from uuid import uuid4
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from harness_mem.core.schemas.assimilation import AssimilationDisposition
 from harness_mem.core.schemas.evidence import EvidenceBasis, EvidenceBinding, EvidenceRef, VerificationOutcome
@@ -67,6 +67,10 @@ class KnowledgeEntry(BaseModel):
     title: str = Field(min_length=1)
     statement: str = Field(min_length=1)
     source_report: SourceReport | None = None
+    # Transient join from the transaction receipt. The canonical knowledge
+    # payload and its version remain readable by earlier clients.
+    _file_dependencies: dict[str, str] | None = PrivateAttr(default_factory=dict)
+    _review_state: dict | None = PrivateAttr(default=None)
     verified_at: datetime | None = None
     created_at: datetime = Field(default_factory=_utc_now)
     updated_at: datetime = Field(default_factory=_utc_now)

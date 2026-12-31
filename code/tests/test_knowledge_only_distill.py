@@ -38,6 +38,7 @@ def test_default_path_only_retains_final_knowledge(archive, tmp_path):
     with pytest.raises(ValueError):
         d.save(page, [NOTE])
     assert Distill(root).open(batch_id=batch, continue_batch=True)["page"] == page["page"]
+    assert d.review(page, [NOTE])["ready"]
     assert d.save(page, [NOTE])["saved"] == 1
     assert Distill(root).save(page, [dict(reversed(list(NOTE.items())))])["replay"]
     with pytest.raises(ValueError):
@@ -120,6 +121,7 @@ def test_interrupted_commit_retries_without_duplicate_or_source(archive, tmp_pat
     with monkeypatch.context() as patch:
         patch.setattr(knowledge_pages.knowledge_writer, "submit", fail_after_readback)
         with pytest.raises(OSError):
+            assert d.review(page, [NOTE])["ready"]
             d.save(page, [NOTE])
     assert d.open(batch_id=page["batch_id"])["page"] == page["page"]
     assert d.save(page, [dict(NOTE, title="Other")])["error"] == "different_committed_request"
@@ -174,7 +176,9 @@ def test_packet_replaces_full_paging_without_weakening_evidence(archive, tmp_pat
     assert "error" in pages.call("advance", {"page": page["page"]})
     bad = pages.call("save", dict(page=page["page"], notes=[dict(NOTE, quote="invented material")]))
     assert bad["error"] == "needs_review"
-    assert Distill(d.data_dir).open(batch_id=page["batch_id"]) == page
+    reopened = Distill(d.data_dir).open(batch_id=page["batch_id"])
+    assert reopened["page"] == page["page"] and reopened["audit"]["pending_chars"] == 0
+    assert pages.call("review", dict(page=page["page"], notes=[NOTE]))["ready"]
     result = pages.call("save", dict(page=page["page"], notes=[NOTE]))
     assert result["saved"]["readback_verified"] and result["next"]["status"] == "completed"
     assert d.save(page, [NOTE])["replay"]
@@ -196,6 +200,10 @@ def test_packet_reaches_unseen_middle_and_final_correction(archive, tmp_path):
             d.find(page, key, where="message")
     with pytest.raises(ValueError):
         d.find(page, "3", where="message", offset=-1)
+    assert d.save(page, [NOTE])["error"] == "needs_review"
+    while d.chunk(page)["audit"]["pending_chars"]:
+        pass
+    assert d.review(page, [NOTE])["ready"]
     assert d.save(page, [NOTE])["readback_verified"]
 
 
@@ -233,7 +241,19 @@ def test_packet_partial_recovery_and_range_read(archive, tmp_path, monkeypatch):
         d.read(page, 5, 3)
     good = dict(NOTE, quote="Keep CanaryAlpha", m=1)  # unique anchor corrects a wrong ordinal
     bad = dict(title="Schedule", text=second, m=4, quote="unlocatable anchor")
-    notes = [good, bad, good]
+    invalid = [good, bad, good]
+    assert not d.review(page, invalid)["ready"]
+    assert d.save(page, invalid)["error"] == "needs_review"
+    assert not (d.data_dir / "store_v2/canonical.sqlite").exists()
+    # Both files change after approval; the still-valid decision survives the interrupted commit.
+    notes = [good]
+    for name, text in (("schedule.txt", second), ("format.txt", "Export thumbnails in PNG format.")):
+        (tmp_path / name).write_text(text, encoding="utf8")
+        notes.append(dict(title=name, text=text, quote={"file": name, "quote": text}))
+    checked = d.review(page, notes)
+    assert checked["ready"]
+    for name in ("schedule.txt", "format.txt"):
+        (tmp_path / name).write_text("Superseded.", encoding="utf8")
     commit = knowledge_writer.submit
 
     def interrupt(*args, **kwargs):
@@ -253,8 +273,14 @@ def test_packet_partial_recovery_and_range_read(archive, tmp_path, monkeypatch):
     assert not d.cleanup(batch, apply=True)["success"] and path.exists()
     retry = d.open(batch_id=batch)
     assert retry["retry"]["rejected"] == [2, 3]
+    assert retry["retry"]["candidates"] == [
+        dict(note=i, candidate_id=checked["checks"][i - 1]["candidate_id"], verdict="STALE") for i in (2, 3)
+    ]
     assert d.sessions(batch_id=batch)["sessions"][0]["status"] == "pending"
     repaired = [dict(bad, quote="Only deploy on Tuesdays")]
+    amended = d.review(retry, repaired)
+    assert amended["ready"]
+    assert amended["checks"][0]["candidate_id"] == retry["retry"]["candidates"][0]["candidate_id"]
     assert d.save(retry, repaired)["saved"] == 1
     assert d.save(retry, repaired)["replay"]
     assert d.open(batch_id=batch)["saved"] == 2
@@ -276,7 +302,9 @@ def test_packet_role_and_ambiguous_anchor(archive, tmp_path):
     assert not d.save(p, [dict(item, m=p["message_count"] - 1)])["success"]
     report = dict(item, m=p["message_count"], text="测试已通过。")
     receipt = d.save(p, [report])
-    assert receipt["knowledge_changes"][0]["statement"].startswith("助手当时记述（未独立核实）")
+    assert receipt["error"] == "needs_review"
+    assert d.sessions(batch_id=p["batch_id"])["sessions"][0]["status"] == "pending"
+    assert not (d.data_dir / "store_v2/canonical.sqlite").exists()
 
 
 def test_partial_handoff_blocks_cleanup_after_retry(archive, tmp_path):
@@ -285,7 +313,12 @@ def test_partial_handoff_blocks_cleanup_after_retry(archive, tmp_path):
     d = Distill(tmp_path / "handoff")
     p = d.open(sessions=_select(d))
     batch = p["batch_id"]
-    partial = d.save(p, [NOTE, dict(NOTE, quote="not found")],
+    rule = "Keep an independent receipt for each delivery."
+    (tmp_path / "policy.txt").write_text(rule, encoding="utf8")
+    notes = [NOTE, dict(title="Delivery", text=rule, quote={"file": "policy.txt", "quote": rule})]
+    assert d.review(p, notes)["ready"]
+    (tmp_path / "policy.txt").write_text("Changed.", encoding="utf8")
+    partial = d.save(p, notes,
                      pending=["Check the owner."], session_notes=["Follow up."])
     assert partial["status"] == "pending"
     d = Distill(d.data_dir)

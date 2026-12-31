@@ -161,10 +161,21 @@ def _metadata_roots(record: Mapping[str, Any]) -> list[str]:
     return list(record.get("project_roots") or ([record["cwd"]] if record.get("cwd") else []))
 
 
+ARCHIVE_CLIENTS = frozenset({"codex", "cursor", "hermes", "opencode"})
+
+
+def inventory_clients(clients):
+    selected = list(dict.fromkeys(HOSTS if clients is None else
+                                  ("codex" if client == "codex-archive" else client for client in clients)))
+    if not selected or set(selected) - set(HOSTS):
+        raise ValueError("clients must select supported hosts")
+    return selected
+
+
 def _inventory_records(adapter, client, issues, archived_only):
     if not archived_only:
         return list_native_records(adapter, client, issues)
-    if client not in {"codex", "cursor", "hermes", "opencode"}:
+    if client not in ARCHIVE_CLIENTS:
         return []
     return adapter.list_session_metadata(archived_only=True, issues=issues)
 
@@ -177,6 +188,15 @@ def _archive_state(client: str, record: Mapping[str, Any]) -> str:
     if client in {"cursor", "hermes", "opencode"} and record.get("archive_state") in {"archived", "not_archived"}:
         return str(record["archive_state"])
     return "unknown"
+
+
+def _inventory_issue(client: str, issue: Mapping[str, Any], *, device=False) -> dict:
+    result = {"client": client, "reason": issue.get("code", "source_scan_failed")}
+    if "count" in issue:
+        result["count"] = int(issue["count"])
+    if device and issue.get("code") == "codex_archive_related_unarchived" and issue.get("session_ids"):
+        result["session_ids"] = issue["session_ids"].split(",")
+    return result
 
 
 def _codex_origin_fields(client: str, metadata: Mapping[str, Any]) -> dict[str, Any]:
@@ -239,7 +259,7 @@ def discover_session_projects(
                            if not archived_only or _archive_state(client, record) == "archived")
         except (OSError, ValueError, sqlite3.Error):
             issues.append({"client": client, "reason": "source_scan_failed"})
-        issues.extend({"client": client, "reason": item.get("code", "source_scan_failed")} for item in host_issues)
+        issues.extend(_inventory_issue(client, item) for item in host_issues)
     grouped: dict[str, list[tuple[str, Mapping[str, Any]]]] = {}
     unknown: list[dict] = []
     for client, record in records:
@@ -482,6 +502,7 @@ class SessionInventory:
     rows: list[dict] = field(default_factory=list)
     native: dict[str, InspectedSource] = field(default_factory=dict)
     issues: list[dict] = field(default_factory=list)
+    versions: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def payload(self) -> dict:
         return {
@@ -508,22 +529,23 @@ def collect_session_inventory(
     selected_sessions: list[dict] | None = None,
     session_id: str | None = None,
     archived_only: bool = False,
+    versions_only: bool = False,
 ) -> SessionInventory:
     if project_root is not None and not project_root.is_absolute():
         raise ValueError("project_root must be absolute")
-    selected = list(dict.fromkeys(HOSTS if clients is None else
-                                  ("codex" if client == "codex-archive" else client for client in clients)))
-    if not selected or set(selected) - set(HOSTS):
-        raise ValueError("clients must select supported hosts")
+    selected = inventory_clients(clients)
     config = load_merged_config(str(project_root) if project_root is not None and project_root.is_dir() else None)
     adapter_factory = adapter_factory or build_inspection_adapter
     project_bindings = _project_context_labels(data_dir) if project_root is None and not lightweight else {}
-    from harness_mem.commands.knowledge_progress import namespaces
+    from harness_mem.commands.knowledge_progress import namespaces, version_key
     assigned = namespaces(data_dir) if project_root is None and not lightweight else {}
     owners: dict[str, set[str]] = {}
     result = SessionInventory(project_name, normalized_root(project_root) if project_root is not None else "")
     sources = []
     jobs: list[SessionDistillJob] = []
+    # A metadata listing and a verification pass do not need the legacy
+    # promotion graph. A full selection still proves each legacy completion.
+    need_jobs = not versions_only and not (lightweight and archived_only)
     if (data_dir / "transcript_ledger.sqlite").is_file():
         with closing(TranscriptStore(data_dir, read_only=True)) as ledger:
             available = ledger.list_sources(project_name=project_name if project_root is not None else None, limit=None)
@@ -533,15 +555,17 @@ def collect_session_inventory(
                        if (session_id is None or source.session_id == session_id)
                        and (source.client in selected or source.client == "codex-archive" and "codex" in selected)
                        and (project_root is None or normalized_root(source.project_root) == normalized_root(project_root))]
-            jobs = [job for job in ledger.list_distill_jobs(project_name=project_name if project_root is not None else None)
-                    if (session_id is None or job.session_id == session_id)
-                    and (project_root is None or normalized_root(job.project_root) == normalized_root(project_root))]
+            if need_jobs:
+                jobs = [job for job in ledger.list_distill_jobs(project_name=project_name if project_root is not None else None)
+                        if (session_id is None or job.session_id == session_id)
+                        and (project_root is None or normalized_root(job.project_root) == normalized_root(project_root))]
     for workspace, name in assigned.items():
         owners.setdefault(name, set()).add(workspace)
-    entries = current_entries(data_dir, project_name if project_root is not None else None)
+    entries = current_entries(data_dir, project_name if project_root is not None else None) if need_jobs else {}
     proven, _ = completed_job_ids(jobs, entries)
     seen_sources: set[str] = set()
     by_identity: dict[tuple[str, str, str, str], dict] = {}
+    requested = {(s.get("client"), s.get("session_id")) for s in selected_sessions or []}
     for client in selected:
         issues: list[dict[str, str]] = []
         try:
@@ -550,8 +574,7 @@ def collect_session_inventory(
         except (OSError, ValueError, sqlite3.Error):
             result.issues.append({"client": client, "reason": "source_scan_failed"})
             continue
-        for issue in issues:
-            result.issues.append({"client": client, "reason": issue.get("code", "source_scan_failed")})
+        result.issues.extend(_inventory_issue(client, issue, device=project_root is None) for issue in issues)
         if project_root is None and not lightweight:
             # Previewing each session separately must resolve collisions in
             # the same order as opening a batch of their verified references.
@@ -560,6 +583,8 @@ def collect_session_inventory(
                 _device_project_name(root, project_bindings, owners)
         for record in records:
             if session_id is not None and record.get("session_id") != session_id:
+                continue
+            if selected_sessions is not None and (client, record.get("session_id")) not in requested:
                 continue
             preliminary = _metadata_row(client, record, project_name, project_root)
             if archived_only and preliminary["archive_state"] != "archived":
@@ -617,6 +642,7 @@ def collect_session_inventory(
                         native.readability, native.captured_bytes, native.text = "excluded", None, ""
                         native.native_input_bytes, native.authored_user_texts = None, None
                         native.native_input_digest = None
+                        native.review_finals = ()
                     elif record_config.capture_private_tags:
                         native.text, _ = redact_private_text(native.text)
                         if native.captured_bytes is not None:
@@ -650,19 +676,10 @@ def collect_session_inventory(
                 owner = (_device_project_name(native_root, project_bindings, owners) if native_root
                          else f"unassigned-{preliminary['source_id'].replace('-', '')[:12]}")
             source_id = transcript_source_id(client=client, project_name=owner, session_id=native.session_id, source_uri=native.source_uri)
-            if project_root is None and selected_sessions is not None:
-                # Filter the fully read source by locator identity. Callers
-                # still check the exact revision, including cleanup replay
-                # which must see a changed or reintroduced native file.
-                locators = {source_id, preliminary["source_id"], *(source.id for source in record_sources)}
-                if not any(item.get("client") == client and item.get("session_id") == native.session_id
-                           and item.get("source_id") in locators for item in selected_sessions):
-                    continue
             reference = session_reference(client, native.session_id, source_id, f"sha256:{native.native_digest}")
             # One locator is one visible native session, even if a previous
             # correction explicitly used a different knowledge destination.
             # Only a capture from this same workspace may supply its job.
-            seen_sources.update(source.id for source in record_sources)
             matching = [source for source in sources if source.client == client and source.session_id == native.session_id
                         and source.project_name == owner
                         and (project_root is not None or normalized_root(source.project_root) == native_root)
@@ -670,10 +687,21 @@ def collect_session_inventory(
             matching_jobs = [job for job in jobs for source in matching if job.source_id == source.id
                              and job.source_revision == source.source_revision
                              and source.raw_sha256 == native.native_digest]
-            seen_sources.update(source.id for source in matching)
             job = max(matching_jobs, key=lambda value: value.updated_at) if matching_jobs else None
             if project_root is None and job is not None:
                 reference = session_reference(job.client, job.session_id, job.source_id, job.source_revision)
+            if project_root is None and selected_sessions is not None:
+                # A moved archive can retain the ledger locator that discovery returned.
+                # Resolve it only after checking the full workspace and captured digest.
+                # The caller still verifies the pinned metadata and native input version.
+                locators = {source_id, preliminary["source_id"], *(source.id for source in record_sources)}
+                if archived_only and client == "codex" and job is not None:
+                    locators.add(reference["source_id"])
+                if not any(item.get("client") == client and item.get("session_id") == native.session_id
+                           and item.get("source_id") in locators for item in selected_sessions):
+                    continue
+            seen_sources.update(source.id for source in record_sources)
+            seen_sources.update(source.id for source in matching)
             processing = "pending"
             if native.ownership not in {"project", "source"}:
                 processing = "not_selected"
@@ -701,11 +729,17 @@ def collect_session_inventory(
                 if previous["ownership"] != row["ownership"]:
                     previous.update(ownership="unknown", processing="not_selected")
                     result.native.pop(previous["reference_id"], None)
+                    result.versions.pop(previous["metadata_reference_id"], None)
                 continue
             by_identity[key] = row
             result.rows.append(row)
             if native.ownership in {"project", "source"} and native.readability != "excluded":
-                result.native[reference["reference_id"]] = native
+                if not versions_only:
+                    result.native[reference["reference_id"]] = native
+                elif native.readability in {"readable", "empty_draft", "empty_source"}:
+                    # The caller only needs the current job identity. Discard
+                    # every full conversation before parsing the next one.
+                    result.versions[row["metadata_reference_id"]] = (version_key(native, row["project_root"]), owner)
         # Unknown/other ownership is counted, never eligible for a manual batch.
     # The ledger does not prove a native source is still archived.
     for source in (() if archived_only else sources):
